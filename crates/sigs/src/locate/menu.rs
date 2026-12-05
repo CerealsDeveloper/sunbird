@@ -37,6 +37,7 @@ use crate::{
       seeded_steps,
    },
    one,
+   only,
 };
 
 /// `MenuItem::Submenu`, from the constructor Discord's own submenus ("Create
@@ -735,6 +736,170 @@ pub fn message_context_menu(ix: &Index<'_>) -> Found<MessageMenu> {
       vec_push,
       separator_tag: separator_tag(ix, &push, &layout),
       layout,
+   })
+}
+
+/// The menus Discord builds for one thing, a person or a channel, and the
+/// step that turns a builder's items into the menu it draws.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub struct TargetMenus {
+   /// Takes the person's id in the first argument after the return slot, by
+   /// value.
+   pub user:    usize,
+   /// The same, with a channel's id.
+   pub channel: usize,
+   /// The same, with a server's id.
+   pub guild:   usize,
+   /// `fn(out, &Vec<MenuItem>)` for the user, channel and server menu in that
+   /// order. Unlike the message menu, which hands its `Vec<MenuItem>` back to
+   /// its caller, these convert it themselves, so a row has to be in the vec
+   /// before the step runs. Windows compiles one step for all three and Linux
+   /// one per menu, so the addresses repeat with the build.
+   pub rows:    [usize; 3],
+}
+
+/// The one builder that loads every one of `ids`, the ids Discord gives its
+/// own rows through `with_id`. Those are the client's own analytics names, so
+/// they outlive a menu being renamed.
+#[cfg(desktop_locators)]
+fn builder_of(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
+   let loaders = |needle: &[u8]| {
+      let mut found = ix
+         .text(needle)
+         .into_iter()
+         .flat_map(|hit| ix.loads_of(hit..hit + 1))
+         .filter_map(|(site, _)| ix.function(site))
+         .map(|func| func.start)
+         .collect::<Vec<_>>();
+      found.sort_unstable();
+      found.dedup();
+      found
+   };
+   let (first, rest) = ids.split_first().ok_or("no ids to look for")?;
+   let mut found = loaders(first);
+   for needle in rest {
+      let also = loaders(needle);
+      found.retain(|start| also.contains(start));
+   }
+   one(&format!("the {what} menu builder"), &found)
+}
+
+/// Steps looked at before a builder starts on its items.
+#[cfg(desktop_locators)]
+const MENU_HEAD: usize = 64;
+
+/// A menu built for one id, which comes in by value: nothing loads from that
+/// argument, which is what tells a snowflake from a pointer.
+#[cfg(desktop_locators)]
+fn target_menu(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
+   let id = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
+   let build = builder_of(ix, what, ids)?;
+   let steps = ix.func(build)?.flat_steps();
+   let head = &steps[..steps.len().min(MENU_HEAD)];
+   let mut by_value = true;
+   flow::follow(ix.isa, head, id, |step, holds| {
+      match step.op {
+         Op::Load { base, .. } | Op::LoadPair { base, .. } if holds(base) => by_value = false,
+         _ => {},
+      }
+   });
+   if by_value {
+      Ok(build)
+   } else {
+      Err(format!("the {what} menu takes a pointer, not an id"))
+   }
+}
+
+/// The step `build` ends on, reading the `Vec<MenuItem>` it filled: its
+/// length at `+0x10`, over the pointer and capacity, and walking items
+/// `item_size` apart.
+///
+/// Windows compiles one step for all three menus. Linux compiles one per menu
+/// and reaches two of them through a thunk, so a builder calling no step
+/// itself is looked one call deeper, and no deeper than that, where a step
+/// stops belonging to this menu alone.
+#[cfg(desktop_locators)]
+fn menu_rows(ix: &Index<'_>, build: usize, item_size: usize) -> Found<usize> {
+   let vec = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
+   let walks = |callee: usize| {
+      ix.func(callee).is_ok_and(|func| {
+         let head = func.head(MENU_HEAD);
+         let reads_len = head.iter().any(|step| {
+            matches!(
+               step.op,
+               Op::Load {
+                  base,
+                  offset: 0x10,
+                  size: 8,
+                  ..
+               } if base == vec
+            )
+         });
+         // The stride reaches the decoder as the `lea` onto the next item, or
+         // as the size an allocation is asked for, never as the `imul`.
+         let strides = head.iter().any(|step| {
+            match step.op {
+               Op::Offset { offset, .. } => usize::try_from(offset).is_ok_and(|at| at == item_size),
+               Op::Imm { value, .. } => usize::try_from(value).is_ok_and(|size| size == item_size),
+               _ => false,
+            }
+         });
+         reads_len && strides
+      })
+   };
+   let mut calls = ix.func(build)?.calls();
+   calls.sort_unstable();
+   calls.dedup();
+   let direct = calls
+      .iter()
+      .copied()
+      .filter(|&callee| walks(callee))
+      .collect::<Vec<usize>>();
+   if !direct.is_empty() {
+      return only(direct, "the menu rows step");
+   }
+   let mut behind = Vec::new();
+   for callee in calls {
+      let Ok(func) = ix.func(callee) else {
+         continue;
+      };
+      behind.extend(func.calls().into_iter().filter(|&step| walks(step)));
+   }
+   only(behind, "the menu rows step")
+}
+
+/// The menus on a person, a channel and a server.
+///
+/// One builder covers every place a person is right clicked (the member list,
+/// a message's author, a voice channel, a DM) and names itself per place, so
+/// the row ids are what it is found by. The server's rows are all shared with
+/// a second menu drawing the same set elsewhere, which `MOVE_TO_MENU` is what
+/// tells apart. `item_size` is the `MenuItem` stride from the message menu's
+/// layout, which tells each menu's rows step from the other slice walks its
+/// builder calls.
+#[cfg(desktop_locators)]
+pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
+   let user = target_menu(ix, "user", &[b"GuildUserContextMenu", b"DMUserContextMenu"])?;
+   let channel = target_menu(ix, "channel", &[
+      b"COLLAPSE_ALL_CATEGORIES",
+      b"EDIT_CHANNEL",
+      b"COPY_ID_CHANNEL",
+   ])?;
+   let guild = target_menu(ix, "server", &[
+      b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
+      b"MOVE_TO_MENU",
+      b"REPORT_SERVER_NO_NAME",
+   ])?;
+   Ok(TargetMenus {
+      user,
+      channel,
+      guild,
+      rows: [
+         menu_rows(ix, user, item_size)?,
+         menu_rows(ix, channel, item_size)?,
+         menu_rows(ix, guild, item_size)?,
+      ],
    })
 }
 
