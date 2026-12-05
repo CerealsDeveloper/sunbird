@@ -23,6 +23,7 @@ use crate::{
    ChoiceSpec,
    Gesture,
    IconSpec,
+   MenuTarget,
    TapModifiers,
    WasmAction,
    wasm::{
@@ -105,6 +106,43 @@ impl Guest {
             .into_iter()
             .map(|child| self.choice(child))
             .collect::<Result<_, _>>()?,
+         target:      MenuTarget::Message,
+      };
+      let resource = self
+         .table
+         .push(Action(action.clone()))
+         .map_err(|_| ui::UiError::Failed)?;
+      lock(&REGISTRATIONS).push(Registration {
+         action: action.clone(),
+         session: self.session.clone(),
+         tag,
+      });
+      platform.action_added(&action);
+      Ok(resource)
+   }
+
+   /// A row in one of the menus about a single thing, which only Desktop
+   /// draws. It shares the message row's registry and `Action` resource.
+   pub(crate) fn add_menu_row(
+      &mut self,
+      tag: u32,
+      target: ui::MenuTarget,
+      action: ui::MenuAction,
+   ) -> Result<Resource<Action>, ui::UiError> {
+      static NEXT: AtomicU64 = AtomicU64::new(1 << 32);
+      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
+      let action = WasmAction {
+         id:          NEXT.fetch_add(1, Ordering::Relaxed),
+         plugin:      self.plugin.name.clone(),
+         row:         self.choice(action.row)?,
+         priority:    action.priority,
+         conditional: action.conditional,
+         children:    action
+            .children
+            .into_iter()
+            .map(|child| self.choice(child))
+            .collect::<Result<_, _>>()?,
+         target:      from_wit(target),
       };
       let resource = self
          .table
@@ -260,11 +298,11 @@ fn lease_of(message: &str) -> Lease {
    Lease::new(&Doc::shared(parsed), false)
 }
 
+/// Whether action `id` shows on `message`, and `None` when the plugin could
+/// not be asked, which a caller redrawing the row wants to tell from a no.
 #[must_use]
-pub fn visible(id: u64, message: &str) -> bool {
-   let Some((session, tag)) = registered(id) else {
-      return false;
-   };
+pub fn asked(id: u64, message: &str) -> Option<bool> {
+   let (session, tag) = registered(id)?;
    let lease = lease_of(message);
    let root = lease.root();
    let shown = session.blocking(async |accessor, exports| {
@@ -278,7 +316,85 @@ pub fn visible(id: u64, message: &str) -> bool {
       shown
    });
    lease.end();
-   shown.unwrap_or(false)
+   shown
+}
+
+#[must_use]
+pub fn visible(id: u64, message: &str) -> bool {
+   asked(id, message).unwrap_or(false)
+}
+
+const fn from_wit(target: ui::MenuTarget) -> MenuTarget {
+   match target {
+      ui::MenuTarget::User => MenuTarget::User,
+      ui::MenuTarget::Channel => MenuTarget::Channel,
+      ui::MenuTarget::Guild => MenuTarget::Guild,
+   }
+}
+
+/// `target` as the guest spells it.
+const fn to_wit(target: MenuTarget) -> Option<ui::MenuTarget> {
+   match target {
+      MenuTarget::User => Some(ui::MenuTarget::User),
+      MenuTarget::Channel => Some(ui::MenuTarget::Channel),
+      MenuTarget::Guild => Some(ui::MenuTarget::Guild),
+      MenuTarget::Message => None,
+   }
+}
+
+/// The same for a menu row, `None` when the plugin could not be asked.
+#[must_use]
+pub fn menu_asked(id: u64, target: MenuTarget, on: u64) -> Option<bool> {
+   let (session, tag) = registered(id)?;
+   let target = to_wit(target)?;
+   session.blocking(async |accessor, exports| {
+      let Some(handler) = exports.menu.as_ref() else {
+         return Ok(false);
+      };
+      handler.call_menu_action_visible(accessor, tag, target, on).await
+   })
+}
+
+/// The rows of menu row `id`'s submenu for the thing the menu is on, as the
+/// plugin labels them now, and `None` when it could not be asked.
+#[must_use]
+pub fn menu_children(id: u64, target: MenuTarget, on: u64) -> Option<Vec<ChoiceSpec>> {
+   let (session, tag) = registered(id)?;
+   let target = to_wit(target)?;
+   let rows = session.blocking(async |accessor, exports| {
+      let Some(handler) = exports.menu.as_ref() else {
+         return Ok(Vec::new());
+      };
+      handler.call_menu_children(accessor, tag, target, on).await
+   })?;
+   Some(
+      rows
+         .into_iter()
+         .map(|row| {
+            ChoiceSpec {
+               label:  row.label,
+               icon:   row.icon.map(IconSpec::from),
+               danger: row.danger,
+            }
+         })
+         .collect(),
+   )
+}
+
+pub fn menu_press(id: u64, child: Option<u32>, target: MenuTarget, on: u64) {
+   let (Some((session, tag)), Some(target)) = (registered(id), to_wit(target)) else {
+      return;
+   };
+   session.run(Box::new(move |accessor, instance| {
+      Box::pin(async move {
+         let Some(handler) = instance.menu.as_ref() else {
+            return Ok(());
+         };
+         handler
+            .call_on_menu_action(accessor, tag, child, target, on)
+            .await
+      })
+   }));
 }
 
 pub fn press(id: u64, child: Option<u32>, message: &str) {

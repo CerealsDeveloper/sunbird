@@ -19,6 +19,9 @@ use std::{
 };
 
 use phoenix_runtime::{
+   ChoiceSpec,
+   IconSpec,
+   MenuTarget,
    discord::RequestAction,
    js::{
       Engine,
@@ -132,9 +135,14 @@ pub struct DesktopAction<'js> {
    pub danger:   bool,
    pub priority: i32,
    pub visible:  Option<Function<'js>>,
+   /// Asked as the row's submenu opens, for rows whose label depends on what
+   /// the menu is on.
+   pub relabel:  Option<Function<'js>>,
    pub on_press: Function<'js>,
    /// The action whose submenu this one sits in.
    pub parent:   Option<u64>,
+   /// Which context menu the row is in.
+   pub kind:     MenuTarget,
 }
 
 impl DesktopAction<'_> {
@@ -148,6 +156,7 @@ impl DesktopAction<'_> {
          has_visible: self.visible.is_some(),
          parent:      self.parent,
          owner:       context_menu::Owner::Js,
+         kind:        self.kind,
       }
    }
 }
@@ -797,6 +806,136 @@ pub fn invoke_message_action(engine: &Engine, action_id: u64, message_id: u64, c
    });
 }
 
+/// The signed-in user's id, as Phoenix's store knows it, so a row about a
+/// person can tell the owner apart.
+fn me_id() -> Option<String> {
+   let state = phoenix_runtime::state()?;
+   let db = store::database(&state.files_dir()).ok()?;
+   let raw = store::meta(&db, "me").ok().flatten()?;
+   serde_json::from_str::<serde_json::Value>(&raw)
+      .ok()?
+      .get("id")
+      .and_then(serde_json::Value::as_str)
+      .map(str::to_owned)
+}
+
+/// The `ctx` a menu row's callbacks get: the id of the thing the menu is on,
+/// under `id` and under the name its own kind carries, like `userId`.
+fn build_menu_context<'js>(
+   ctx: &Ctx<'js>,
+   target: MenuTarget,
+   id: u64,
+) -> rquickjs::Result<Object<'js>> {
+   let arg = Object::new(ctx.clone())?;
+   let (kind, named) = match target {
+      MenuTarget::User => ("user", "userId"),
+      MenuTarget::Channel => ("channel", "channelId"),
+      MenuTarget::Guild => ("guild", "guildId"),
+      // Message rows are called with `build_message_context` instead.
+      MenuTarget::Message => ("message", "messageId"),
+   };
+   arg.set("target", kind)?;
+   arg.set("id", id.to_string())?;
+   arg.set(named, id.to_string())?;
+   match me_id() {
+      Some(me) => arg.set("currentUserId", me.as_str())?,
+      None => arg.set("currentUserId", Value::new_null(ctx.clone()))?,
+   }
+   Ok(arg)
+}
+
+/// Evaluates an `addMenuAction`'s synchronous `visible(ctx)` predicate.
+pub fn check_menu_visible(engine: &Engine, action_id: u64, target: MenuTarget, id: u64) -> bool {
+   engine.with(|ctx| {
+      let Some((plugin, visible)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let list = registry.actions.borrow();
+         let entry = list.iter().find(|entry| entry.id == action_id)?;
+         Some((entry.plugin.clone(), entry.visible.clone()?))
+      }) else {
+         return true;
+      };
+      let Ok(arg) = build_menu_context(&ctx, target, id) else {
+         return true;
+      };
+      match visible.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+         // Nothing can wait on a promise while Discord draws the menu.
+         Ok(val) if val.is_promise() => true,
+         Ok(val) => val.as_bool().unwrap_or(true),
+         Err(err) => {
+            log::error!("[{plugin}] addMenuAction visible: {err}");
+            false
+         },
+      }
+   })
+}
+
+/// Invokes a registered `addMenuAction`'s `onPress(ctx)` callback.
+pub fn invoke_menu_action(engine: &Engine, action_id: u64, target: MenuTarget, id: u64) {
+   engine.with(|ctx| {
+      let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let list = registry.actions.borrow();
+         let entry = list.iter().find(|entry| entry.id == action_id)?;
+         Some((entry.plugin.clone(), entry.on_press.clone()))
+      }) else {
+         return;
+      };
+      let Ok(arg) = build_menu_context(&ctx, target, id) else {
+         return;
+      };
+      if let Err(err) = on_press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
+         log::error!("[{plugin}] addMenuAction onPress: {err}");
+      }
+   });
+}
+
+/// One row of a `relabel` answer: a label on its own, or `{ label, icon,
+/// danger }`.
+fn menu_row(ctx: &Ctx<'_>, plugin: &str, row: &Value<'_>) -> Option<ChoiceSpec> {
+   if let Some(label) = row.as_string() {
+      return Some(ChoiceSpec {
+         label:  label.to_string().ok()?,
+         icon:   None,
+         danger: false,
+      });
+   }
+   let row = row.as_object()?;
+   Some(ChoiceSpec {
+      label:  row.get::<_, String>("label").ok()?,
+      icon:   checked_icon(ctx, plugin, row.get::<_, Option<String>>("icon").ok()?)
+         .ok()?
+         .map(IconSpec::Mana),
+      danger: row.get::<_, Option<bool>>("danger").ok()?.unwrap_or(false),
+   })
+}
+
+/// Asks an `addMenuAction`'s `relabel(ctx)` what its submenu rows should say
+/// for the thing this menu is on. Nothing leaves the registered rows standing.
+pub fn menu_children(
+   engine: &Engine,
+   action_id: u64,
+   target: MenuTarget,
+   id: u64,
+) -> Option<Vec<ChoiceSpec>> {
+   engine.with(|ctx| {
+      let (plugin, relabel) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let list = registry.actions.borrow();
+         let entry = list.iter().find(|entry| entry.id == action_id)?;
+         Some((entry.plugin.clone(), entry.relabel.clone()?))
+      })?;
+      let arg = build_menu_context(&ctx, target, id).ok()?;
+      match relabel.call::<_, Vec<Value<'_>>>((arg,)).catch(&ctx) {
+         Ok(rows) => rows
+            .iter()
+            .map(|row| menu_row(&ctx, &plugin, row))
+            .collect::<Option<Vec<_>>>(),
+         Err(err) => {
+            log::error!("[{plugin}] addMenuAction relabel: {err}");
+            None
+         },
+      }
+   })
+}
+
 static NEXT_ACTION: AtomicU64 = AtomicU64::new(1);
 
 fn register_action<'js>(ctx: &Ctx<'js>, action: DesktopAction<'js>) -> rquickjs::Result<()> {
@@ -857,8 +996,10 @@ fn add_message_action<'js>(
             danger:   child.get::<_, Option<bool>>("danger")?.unwrap_or(false),
             priority: i32::try_from(order).unwrap_or(i32::MAX),
             visible:  None,
+            relabel:  None,
             on_press: child.get("onPress")?,
             parent:   Some(id),
+            kind:     MenuTarget::Message,
          })
       })
       .collect::<rquickjs::Result<Vec<_>>>()?;
@@ -870,8 +1011,95 @@ fn add_message_action<'js>(
       danger,
       priority,
       visible,
+      relabel: None,
       on_press,
       parent: None,
+      kind: MenuTarget::Message,
+   })?;
+   for child in children {
+      register_action(ctx, child)?;
+   }
+   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| remove_action(&ctx, id))?;
+   remove.set("update", Function::new(ctx.clone(), || {})?)?;
+   Ok(remove)
+}
+
+/// Which menu a row asked for, as `target` names it.
+fn menu_target(ctx: &Ctx<'_>, name: &str) -> rquickjs::Result<MenuTarget> {
+   match name {
+      "user" => Ok(MenuTarget::User),
+      "channel" => Ok(MenuTarget::Channel),
+      "guild" => Ok(MenuTarget::Guild),
+      _ => Err(Exception::throw_type(
+         ctx,
+         "addMenuAction target must be user, channel or guild",
+      )),
+   }
+}
+
+/// `addMessageAction`'s shape for the menus about one thing, which name it
+/// in `target` and hand their callbacks that thing's id.
+fn add_menu_action<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   let kind = menu_target(ctx, &options.get::<_, String>("target")?)?;
+   let label = options.get::<_, String>("label")?;
+   let icon = checked_icon(ctx, plugin, options.get::<_, Option<String>>("icon")?)?;
+   let danger = options.get::<_, Option<bool>>("danger")?.unwrap_or(false);
+   let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
+   let visible = options.get::<_, Option<Function<'js>>>("visible")?;
+   let relabel = options.get::<_, Option<Function<'js>>>("relabel")?;
+   let children = options.get::<_, Option<Vec<Object<'js>>>>("children")?;
+   let on_press = match (
+      options.get::<_, Option<Function<'js>>>("onPress")?,
+      &children,
+   ) {
+      (Some(on_press), _) => on_press,
+      (None, Some(_)) => Function::new(ctx.clone(), || {})?,
+      (None, None) => {
+         return Err(Exception::throw_type(
+            ctx,
+            "addMenuAction needs onPress or children",
+         ));
+      },
+   };
+   let id = NEXT_ACTION.fetch_add(1, Ordering::Relaxed);
+   // Read every child before registering anything, so a bad one leaves no
+   // half-built submenu behind.
+   let children = children
+      .into_iter()
+      .flatten()
+      .enumerate()
+      .map(|(order, child)| {
+         Ok(DesktopAction {
+            id:       NEXT_ACTION.fetch_add(1, Ordering::Relaxed),
+            plugin:   plugin.to_owned(),
+            label:    child.get("label")?,
+            icon:     checked_icon(ctx, plugin, child.get("icon")?)?,
+            danger:   child.get::<_, Option<bool>>("danger")?.unwrap_or(false),
+            priority: i32::try_from(order).unwrap_or(i32::MAX),
+            visible:  None,
+            relabel:  None,
+            on_press: child.get("onPress")?,
+            parent:   Some(id),
+            kind,
+         })
+      })
+      .collect::<rquickjs::Result<Vec<_>>>()?;
+   register_action(ctx, DesktopAction {
+      id,
+      plugin: plugin.to_owned(),
+      label,
+      icon,
+      danger,
+      priority,
+      visible,
+      relabel,
+      on_press,
+      parent: None,
+      kind,
    })?;
    for child in children {
       register_action(ctx, child)?;
@@ -1060,8 +1288,10 @@ fn add_profile_tab<'js>(
       danger: false,
       priority,
       visible: None,
+      relabel: None,
       on_press,
       parent: None,
+      kind: MenuTarget::Message,
    })?;
 
    let closer = Rc::clone(&tab);
@@ -2405,6 +2635,14 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       "addMessageAction",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
          add_message_action(&ctx, &action_owner, &options)
+      })?,
+   )?;
+
+   let menu_owner = plugin.to_owned();
+   ui.set(
+      "addMenuAction",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         add_menu_action(&ctx, &menu_owner, &options)
       })?,
    )?;
 

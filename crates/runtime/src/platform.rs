@@ -398,17 +398,34 @@ pub struct ChoiceSpec {
    pub danger: bool,
 }
 
-/// A wasm plugin's row in the message long-press menu.
+/// Which context menu a plugin's row belongs in. Every menu but the
+/// message one is Desktop only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuTarget {
+   /// The message menu, which every platform has.
+   Message,
+   /// A person, wherever one is right clicked.
+   User,
+   /// A channel in the server's channel list.
+   Channel,
+   /// A server in the server list.
+   Guild,
+}
+
+/// A wasm plugin's row in a context menu.
 #[derive(Clone, Debug)]
 pub struct WasmAction {
    pub id:          u64,
    pub plugin:      String,
    pub row:         ChoiceSpec,
    pub priority:    i32,
-   /// Shown only where [`crate::wasm_action_visible`] says so.
+   /// Shown only where [`crate::wasm_action_visible`] (or, for the other
+   /// menus, [`crate::wasm_menu_asked`]) says so.
    pub conditional: bool,
    /// A submenu on Desktop.
    pub children:    Vec<ChoiceSpec>,
+   /// Which menu it sits in.
+   pub target:      MenuTarget,
 }
 
 /// Why a theme or font change did not happen.

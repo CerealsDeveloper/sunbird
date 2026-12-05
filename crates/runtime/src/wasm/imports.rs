@@ -2304,6 +2304,15 @@ impl ui::Host for Guest {
       self.add_action(tag, action)
    }
 
+   fn add_menu_action(
+      &mut self,
+      tag: u32,
+      target: ui::MenuTarget,
+      action: ui::MenuAction,
+   ) -> Result<Resource<crate::wasm::actions::Action>, ui::UiError> {
+      self.add_menu_row(tag, target, action)
+   }
+
    fn current_place(&mut self) -> Place {
       place_here()
    }

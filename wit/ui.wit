@@ -173,6 +173,30 @@ interface ui {
       children: list<choice>,
    }
 
+   /// What a context menu is on, for the menus that are about one thing rather than a
+   /// message. A build that cannot place a row in one of these refuses it rather than putting it
+   /// somewhere else, so a new case here is additive.
+   enum menu-target {
+      /// A person, wherever one is right clicked: the member list, a message's author, a voice
+      /// channel, a DM.
+      user,
+      /// A channel in the server's channel list.
+      channel,
+      /// A server in the server list.
+      guild,
+   }
+
+   /// A row in the context menu on something that is not a message, under Discord's own rows.
+   /// The menu closes on press.
+   record menu-action {
+      row: choice,
+      priority: s32,
+      /// Asks `menu-handler.menu-action-visible` each time the menu opens.
+      conditional: bool,
+      /// Makes the row a submenu.
+      children: list<choice>,
+   }
+
    /// Dropping it takes the row down.
    resource action;
 
@@ -231,6 +255,8 @@ interface ui {
    /// Draws in the place named `where`, like `message-content`, which the SDK's `Decoration` names.
    decorate: func(tag: u32, where: string, priority: s32) -> result<decorator, ui-error>;
    add-message-action: func(tag: u32, action: message-action) -> result<action, ui-error>;
+   /// A row in the context menu on a person, a channel or a server. Desktop only.
+   add-menu-action: func(tag: u32, target: menu-target, action: menu-action) -> result<action, ui-error>;
    add-profile-tab: func(tag: u32, title: string, priority: s32) -> result<profile-tab, ui-error>;
    /// A section headed `title` on phone profiles, drawn through `ui-handler.render` per user id.
    /// Desktop draws none.
@@ -298,4 +324,24 @@ interface ui-handler {
    on-message-action: async func(tag: u32, child: option<u32>, message: borrow<message>);
    /// The first plugin to name a gesture has it run. Asked on Discord's UI thread on Desktop.
    double-tapped: func(tag: u32, message: borrow<message>) -> option<gesture>;
+}
+
+/// The handlers for rows in the menus that are about one thing rather than a message, apart from
+/// `ui-handler` so a plugin built before they existed still loads: the host takes an interface a
+/// component does not export as one it never implemented.
+interface menu-handler {
+   use types.{snowflake};
+   use ui.{choice, menu-target};
+
+   /// Whether `conditional` menu row `tag` shows for the person, channel or server the menu is
+   /// on, asked as it opens.
+   menu-action-visible: func(tag: u32, target: menu-target, id: snowflake) -> bool;
+   /// The rows of `tag`'s submenu, asked as the submenu opens, so a row can say what pressing it
+   /// will do for the thing this menu is on ("Unfavorite" rather than "Favorite"). The rows
+   /// registered with `add-menu-action` are kept when this answers an empty list, or a list of
+   /// another length.
+   menu-children: func(tag: u32, target: menu-target, id: snowflake) -> list<choice>;
+   /// A press on a menu row added with `add-menu-action`, on the thing the menu is on. `child` is
+   /// the index of the submenu row pressed, if one was.
+   on-menu-action: async func(tag: u32, child: option<u32>, target: menu-target, id: snowflake);
 }

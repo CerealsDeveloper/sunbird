@@ -294,7 +294,13 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
       Handler {
          export:  "ui-handler",
          grant:   None,
-         methods: &["ui_event", "render", "action_visible", "message_action", "double_tapped"],
+         methods: &[
+            "ui_event",
+            "render",
+            "action_visible",
+            "message_action",
+            "double_tapped",
+         ],
          items:   quote! {
             async fn ui_event(
                _tag: Tag,
@@ -367,6 +373,78 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
                   message: &#imports::entities::Message,
                ) -> Option<#imports::ui::Gesture> {
                   <#ty as Plugin>::double_tapped(Tag::try_from(tag).ok()?, message)
+               }
+            }
+         },
+      },
+      Handler {
+         export:  "menu-handler",
+         grant:   None,
+         methods: &["menu_action_visible", "menu_children", "menu_action"],
+         items:   quote! {
+            /// Whether a `conditional` menu row shows for the person, channel
+            /// or server the menu is on.
+            fn menu_action_visible(
+               _tag: Tag,
+               _target: #imports::ui::MenuTarget,
+               _id: u64,
+            ) -> bool {
+               true
+            }
+
+            /// The rows of a menu row's submenu, asked as it opens, so a label
+            /// can say what pressing it will do for this person, channel or
+            /// server. An empty list keeps the rows the plugin registered.
+            fn menu_children(
+               _tag: Tag,
+               _target: #imports::ui::MenuTarget,
+               _id: u64,
+            ) -> Vec<#imports::ui::Choice> {
+               Vec::new()
+            }
+
+            /// A press on a row added with `add_menu_action`, on the thing the
+            /// menu is on.
+            async fn menu_action(
+               _tag: Tag,
+               _child: Option<u32>,
+               _target: #imports::ui::MenuTarget,
+               _id: u64,
+            ) {
+            }
+         },
+         forward: quote! {
+            impl #handlers::menu_handler::Guest for SunbirdExports {
+               fn menu_action_visible(
+                  tag: u32,
+                  target: #imports::ui::MenuTarget,
+                  id: u64,
+               ) -> bool {
+                  Tag::try_from(tag)
+                     .is_ok_and(|tag| <#ty as Plugin>::menu_action_visible(tag, target, id))
+               }
+
+               fn menu_children(
+                  tag: u32,
+                  target: #imports::ui::MenuTarget,
+                  id: u64,
+               ) -> Vec<#imports::ui::Choice> {
+                  Tag::try_from(tag).map_or_else(
+                     |_| Vec::new(),
+                     |tag| <#ty as Plugin>::menu_children(tag, target, id),
+                  )
+               }
+
+               async fn on_menu_action(
+                  tag: u32,
+                  child: Option<u32>,
+                  target: #imports::ui::MenuTarget,
+                  id: u64,
+               ) {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return;
+                  };
+                  <#ty as Plugin>::menu_action(tag, child, target, id).await;
                }
             }
          },

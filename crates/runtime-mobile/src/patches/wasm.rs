@@ -20,6 +20,7 @@ use phoenix_runtime::{
    ChoiceSpec,
    Decoration,
    IconSpec,
+   MenuTarget,
    MountSlot,
    UiRefusal,
    WasmAction,
@@ -208,6 +209,13 @@ pub fn tab_contribution(tab: u64) -> Option<ContributionId> {
 }
 
 pub fn action_added(action: &WasmAction) {
+   // Phones draw these menus too, but as sheets with no accessibility id of
+   // their own and nothing in the tree naming the channel, server or person
+   // they were opened on, so the row stays off rather than landing in the
+   // message menu, where it would act on the wrong thing.
+   if action.target != MenuTarget::Message {
+      return;
+   }
    if !action.children.is_empty() {
       submenus().insert(action.id, Submenu {
          title: action.row.label.clone(),
