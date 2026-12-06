@@ -661,6 +661,21 @@ pub fn cached_author(message_id: u64) -> Option<u64> {
    message.get("author")?.get("id")?.as_str()?.parse().ok()
 }
 
+fn me_id_in(db: &std::path::Path) -> Option<String> {
+   let raw = store::meta(db, "me").ok().flatten()?;
+   serde_json::from_str::<serde_json::Value>(&raw)
+      .ok()?
+      .get("id")
+      .and_then(serde_json::Value::as_str)
+      .map(str::to_owned)
+}
+
+fn me_id() -> Option<String> {
+   let state = phoenix_runtime::state()?;
+   let db = store::database(&state.files_dir()).ok()?;
+   me_id_in(&db)
+}
+
 fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, Option<String>) {
    let Some(state) = phoenix_runtime::state() else {
       return (None, None);
@@ -682,16 +697,7 @@ fn cached_message_and_me(channel_id: u64, message_id: u64) -> (Option<String>, O
    let msg_json = rows
       .ok()
       .and_then(|rows| rows.first("v").and_then(Cell::text).map(str::to_owned));
-   let me_id = store::meta(&db, "me")
-      .ok()
-      .flatten()
-      .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-      .and_then(|val| {
-         val.get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-      });
-   (msg_json, me_id)
+   (msg_json, me_id_in(&db))
 }
 
 /// The channel and author of message `message_id`, and whether the current
@@ -758,6 +764,54 @@ fn build_message_context<'js>(
    Ok(arg)
 }
 
+fn check_visible<'js>(
+   ctx: &Ctx<'js>,
+   action_id: u64,
+   api: &str,
+   arg: impl FnOnce(&Ctx<'js>) -> rquickjs::Result<Object<'js>>,
+) -> bool {
+   let Some((plugin, visible)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+      let list = registry.actions.borrow();
+      let entry = list.iter().find(|entry| entry.id == action_id)?;
+      Some((entry.plugin.clone(), entry.visible.clone()?))
+   }) else {
+      return true;
+   };
+   let Ok(arg) = arg(ctx) else {
+      return true;
+   };
+   match visible.call::<_, Value<'_>>((arg,)).catch(ctx) {
+      // Nothing can wait on a promise while Discord draws the menu.
+      Ok(val) if val.is_promise() => true,
+      Ok(val) => val.as_bool().unwrap_or(true),
+      Err(err) => {
+         log::error!("[{plugin}] {api} visible: {err}");
+         false
+      },
+   }
+}
+
+fn invoke_action<'js>(
+   ctx: &Ctx<'js>,
+   action_id: u64,
+   api: &str,
+   arg: impl FnOnce(&Ctx<'js>) -> rquickjs::Result<Object<'js>>,
+) {
+   let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+      let list = registry.actions.borrow();
+      let entry = list.iter().find(|entry| entry.id == action_id)?;
+      Some((entry.plugin.clone(), entry.on_press.clone()))
+   }) else {
+      return;
+   };
+   let Ok(arg) = arg(ctx) else {
+      return;
+   };
+   if let Err(err) = on_press.call::<_, Value<'_>>((arg,)).catch(ctx) {
+      log::error!("[{plugin}] {api} onPress: {err}");
+   }
+}
+
 /// Evaluates an `addMessageAction`'s synchronous `visible(ctx)` predicate.
 pub fn check_action_visible(
    engine: &Engine,
@@ -766,57 +820,19 @@ pub fn check_action_visible(
    channel_id: u64,
 ) -> bool {
    engine.with(|ctx| {
-      let Some((plugin, visible)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
-         let list = registry.actions.borrow();
-         let entry = list.iter().find(|e| e.id == action_id)?;
-         Some((entry.plugin.clone(), entry.visible.clone()?))
-      }) else {
-         return true;
-      };
-      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
-         return true;
-      };
-      match visible.call::<_, Value<'_>>((arg,)).catch(&ctx) {
-         Ok(val) if val.is_promise() => true,
-         Ok(val) => val.as_bool().unwrap_or(true),
-         Err(err) => {
-            log::error!("[{plugin}] addMessageAction visible: {err}");
-            false
-         },
-      }
+      check_visible(&ctx, action_id, "addMessageAction", |ctx| {
+         build_message_context(ctx, message_id, channel_id, true)
+      })
    })
 }
 
 /// Invokes a registered `addMessageAction`'s `onPress(ctx)` callback.
 pub fn invoke_message_action(engine: &Engine, action_id: u64, message_id: u64, channel_id: u64) {
    engine.with(|ctx| {
-      let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
-         let list = registry.actions.borrow();
-         let entry = list.iter().find(|e| e.id == action_id)?;
-         Some((entry.plugin.clone(), entry.on_press.clone()))
-      }) else {
-         return;
-      };
-      let Ok(arg) = build_message_context(&ctx, message_id, channel_id, true) else {
-         return;
-      };
-      if let Err(err) = on_press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
-         log::error!("[{plugin}] addMessageAction onPress: {err}");
-      }
+      invoke_action(&ctx, action_id, "addMessageAction", |ctx| {
+         build_message_context(ctx, message_id, channel_id, true)
+      });
    });
-}
-
-/// The signed-in user's id, as Phoenix's store knows it, so a row about a
-/// person can tell the owner apart.
-fn me_id() -> Option<String> {
-   let state = phoenix_runtime::state()?;
-   let db = store::database(&state.files_dir()).ok()?;
-   let raw = store::meta(&db, "me").ok().flatten()?;
-   serde_json::from_str::<serde_json::Value>(&raw)
-      .ok()?
-      .get("id")
-      .and_then(serde_json::Value::as_str)
-      .map(str::to_owned)
 }
 
 /// The `ctx` a menu row's callbacks get: the id of the thing the menu is on,
@@ -847,44 +863,18 @@ fn build_menu_context<'js>(
 /// Evaluates an `addMenuAction`'s synchronous `visible(ctx)` predicate.
 pub fn check_menu_visible(engine: &Engine, action_id: u64, target: MenuTarget, id: u64) -> bool {
    engine.with(|ctx| {
-      let Some((plugin, visible)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
-         let list = registry.actions.borrow();
-         let entry = list.iter().find(|entry| entry.id == action_id)?;
-         Some((entry.plugin.clone(), entry.visible.clone()?))
-      }) else {
-         return true;
-      };
-      let Ok(arg) = build_menu_context(&ctx, target, id) else {
-         return true;
-      };
-      match visible.call::<_, Value<'_>>((arg,)).catch(&ctx) {
-         // Nothing can wait on a promise while Discord draws the menu.
-         Ok(val) if val.is_promise() => true,
-         Ok(val) => val.as_bool().unwrap_or(true),
-         Err(err) => {
-            log::error!("[{plugin}] addMenuAction visible: {err}");
-            false
-         },
-      }
+      check_visible(&ctx, action_id, "addMenuAction", |ctx| {
+         build_menu_context(ctx, target, id)
+      })
    })
 }
 
 /// Invokes a registered `addMenuAction`'s `onPress(ctx)` callback.
 pub fn invoke_menu_action(engine: &Engine, action_id: u64, target: MenuTarget, id: u64) {
    engine.with(|ctx| {
-      let Some((plugin, on_press)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
-         let list = registry.actions.borrow();
-         let entry = list.iter().find(|entry| entry.id == action_id)?;
-         Some((entry.plugin.clone(), entry.on_press.clone()))
-      }) else {
-         return;
-      };
-      let Ok(arg) = build_menu_context(&ctx, target, id) else {
-         return;
-      };
-      if let Err(err) = on_press.call::<_, Value<'_>>((arg,)).catch(&ctx) {
-         log::error!("[{plugin}] addMenuAction onPress: {err}");
-      }
+      invoke_action(&ctx, action_id, "addMenuAction", |ctx| {
+         build_menu_context(ctx, target, id)
+      });
    });
 }
 
@@ -938,12 +928,17 @@ pub fn menu_children(
 
 static NEXT_ACTION: AtomicU64 = AtomicU64::new(1);
 
-fn register_action<'js>(ctx: &Ctx<'js>, action: DesktopAction<'js>) -> rquickjs::Result<()> {
+fn register_actions<'js>(
+   ctx: &Ctx<'js>,
+   parent: DesktopAction<'js>,
+   children: Vec<DesktopAction<'js>>,
+) -> rquickjs::Result<()> {
    let registry = ctx
       .userdata::<Desktop<'js>>()
       .ok_or_else(|| Exception::throw_internal(ctx, "no registry"))?;
    let mut list = registry.actions.borrow_mut();
-   list.push(action);
+   list.push(parent);
+   list.extend(children);
    context_menu::sync_actions(list.iter().map(DesktopAction::meta).collect());
    Ok(())
 }
@@ -956,16 +951,23 @@ fn remove_action(ctx: &Ctx<'_>, id: u64) {
    }
 }
 
-fn add_message_action<'js>(
+fn add_action<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    options: &Object<'js>,
+   kind: MenuTarget,
+   api: &str,
 ) -> rquickjs::Result<Function<'js>> {
    let label = options.get::<_, String>("label")?;
    let icon = checked_icon(ctx, plugin, options.get::<_, Option<String>>("icon")?)?;
    let danger = options.get::<_, Option<bool>>("danger")?.unwrap_or(false);
    let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
    let visible = options.get::<_, Option<Function<'js>>>("visible")?;
+   let relabel = if kind == MenuTarget::Message {
+      None
+   } else {
+      options.get::<_, Option<Function<'js>>>("relabel")?
+   };
    let children = options.get::<_, Option<Vec<Object<'js>>>>("children")?;
    let on_press = match (
       options.get::<_, Option<Function<'js>>>("onPress")?,
@@ -976,7 +978,7 @@ fn add_message_action<'js>(
       (None, None) => {
          return Err(Exception::throw_type(
             ctx,
-            "addMessageAction needs onPress or children",
+            &format!("{api} needs onPress or children"),
          ));
       },
    };
@@ -989,39 +991,48 @@ fn add_message_action<'js>(
       .enumerate()
       .map(|(order, child)| {
          Ok(DesktopAction {
-            id:       NEXT_ACTION.fetch_add(1, Ordering::Relaxed),
-            plugin:   plugin.to_owned(),
-            label:    child.get("label")?,
-            icon:     checked_icon(ctx, plugin, child.get("icon")?)?,
-            danger:   child.get::<_, Option<bool>>("danger")?.unwrap_or(false),
+            id: NEXT_ACTION.fetch_add(1, Ordering::Relaxed),
+            plugin: plugin.to_owned(),
+            label: child.get("label")?,
+            icon: checked_icon(ctx, plugin, child.get("icon")?)?,
+            danger: child.get::<_, Option<bool>>("danger")?.unwrap_or(false),
             priority: i32::try_from(order).unwrap_or(i32::MAX),
-            visible:  None,
-            relabel:  None,
+            visible: None,
+            relabel: None,
             on_press: child.get("onPress")?,
-            parent:   Some(id),
-            kind:     MenuTarget::Message,
+            parent: Some(id),
+            kind,
          })
       })
       .collect::<rquickjs::Result<Vec<_>>>()?;
-   register_action(ctx, DesktopAction {
-      id,
-      plugin: plugin.to_owned(),
-      label,
-      icon,
-      danger,
-      priority,
-      visible,
-      relabel: None,
-      on_press,
-      parent: None,
-      kind: MenuTarget::Message,
-   })?;
-   for child in children {
-      register_action(ctx, child)?;
-   }
+   register_actions(
+      ctx,
+      DesktopAction {
+         id,
+         plugin: plugin.to_owned(),
+         label,
+         icon,
+         danger,
+         priority,
+         visible,
+         relabel,
+         on_press,
+         parent: None,
+         kind,
+      },
+      children,
+   )?;
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| remove_action(&ctx, id))?;
    remove.set("update", Function::new(ctx.clone(), || {})?)?;
    Ok(remove)
+}
+
+fn add_message_action<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Function<'js>> {
+   add_action(ctx, plugin, options, MenuTarget::Message, "addMessageAction")
 }
 
 /// Which menu a row asked for, as `target` names it.
@@ -1045,68 +1056,7 @@ fn add_menu_action<'js>(
    options: &Object<'js>,
 ) -> rquickjs::Result<Function<'js>> {
    let kind = menu_target(ctx, &options.get::<_, String>("target")?)?;
-   let label = options.get::<_, String>("label")?;
-   let icon = checked_icon(ctx, plugin, options.get::<_, Option<String>>("icon")?)?;
-   let danger = options.get::<_, Option<bool>>("danger")?.unwrap_or(false);
-   let priority = options.get::<_, Option<i32>>("priority")?.unwrap_or(0);
-   let visible = options.get::<_, Option<Function<'js>>>("visible")?;
-   let relabel = options.get::<_, Option<Function<'js>>>("relabel")?;
-   let children = options.get::<_, Option<Vec<Object<'js>>>>("children")?;
-   let on_press = match (
-      options.get::<_, Option<Function<'js>>>("onPress")?,
-      &children,
-   ) {
-      (Some(on_press), _) => on_press,
-      (None, Some(_)) => Function::new(ctx.clone(), || {})?,
-      (None, None) => {
-         return Err(Exception::throw_type(
-            ctx,
-            "addMenuAction needs onPress or children",
-         ));
-      },
-   };
-   let id = NEXT_ACTION.fetch_add(1, Ordering::Relaxed);
-   // Read every child before registering anything, so a bad one leaves no
-   // half-built submenu behind.
-   let children = children
-      .into_iter()
-      .flatten()
-      .enumerate()
-      .map(|(order, child)| {
-         Ok(DesktopAction {
-            id:       NEXT_ACTION.fetch_add(1, Ordering::Relaxed),
-            plugin:   plugin.to_owned(),
-            label:    child.get("label")?,
-            icon:     checked_icon(ctx, plugin, child.get("icon")?)?,
-            danger:   child.get::<_, Option<bool>>("danger")?.unwrap_or(false),
-            priority: i32::try_from(order).unwrap_or(i32::MAX),
-            visible:  None,
-            relabel:  None,
-            on_press: child.get("onPress")?,
-            parent:   Some(id),
-            kind,
-         })
-      })
-      .collect::<rquickjs::Result<Vec<_>>>()?;
-   register_action(ctx, DesktopAction {
-      id,
-      plugin: plugin.to_owned(),
-      label,
-      icon,
-      danger,
-      priority,
-      visible,
-      relabel,
-      on_press,
-      parent: None,
-      kind,
-   })?;
-   for child in children {
-      register_action(ctx, child)?;
-   }
-   let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| remove_action(&ctx, id))?;
-   remove.set("update", Function::new(ctx.clone(), || {})?)?;
-   Ok(remove)
+   add_action(ctx, plugin, options, kind, "addMenuAction")
 }
 
 static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
@@ -1280,19 +1230,23 @@ fn add_profile_tab<'js>(
          None => phoenix_ui_desktop::toast("This message has no author to show"),
       }
    })?;
-   register_action(ctx, DesktopAction {
-      id,
-      plugin: plugin.to_owned(),
-      label: tab.title.clone(),
-      icon: None,
-      danger: false,
-      priority,
-      visible: None,
-      relabel: None,
-      on_press,
-      parent: None,
-      kind: MenuTarget::Message,
-   })?;
+   register_actions(
+      ctx,
+      DesktopAction {
+         id,
+         plugin: plugin.to_owned(),
+         label: tab.title.clone(),
+         icon: None,
+         danger: false,
+         priority,
+         visible: None,
+         relabel: None,
+         on_press,
+         parent: None,
+         kind: MenuTarget::Message,
+      },
+      Vec::new(),
+   )?;
 
    let closer = Rc::clone(&tab);
    let remove = Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
@@ -2638,13 +2592,15 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
-   let menu_owner = plugin.to_owned();
-   ui.set(
-      "addMenuAction",
-      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
-         add_menu_action(&ctx, &menu_owner, &options)
-      })?,
-   )?;
+   if context_menu::supports_target_menus() {
+      let menu_owner = plugin.to_owned();
+      ui.set(
+         "addMenuAction",
+         Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+            add_menu_action(&ctx, &menu_owner, &options)
+         })?,
+      )?;
+   }
 
    let page_owner = plugin.to_owned();
    ui.set(

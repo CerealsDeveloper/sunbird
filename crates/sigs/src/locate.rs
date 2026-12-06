@@ -652,8 +652,12 @@ pub const LOCATORS: &[Locator] = &[
       name:     "target context menus",
       families: DESKTOP,
       run:      |ix| {
-         let item = menu::message_context_menu(ix)?.layout.size;
-         menu::target_menus(ix, item).map(|menus| format!("{menus:x?}"))
+         if ix.isa == crate::index::Isa::Aarch64 {
+            Ok("arm64 not supported yet".to_owned())
+         } else {
+            let item = menu::message_context_menu(ix)?.layout.size;
+            menu::target_menus(ix, item).map(|menus| format!("{menus:x?}"))
+         }
       },
    },
    Locator {

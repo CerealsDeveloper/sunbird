@@ -174,8 +174,8 @@ interface ui {
    }
 
    /// What a context menu is on, for the menus that are about one thing rather than a
-   /// message. A build that cannot place a row in one of these refuses it rather than putting it
-   /// somewhere else, so a new case here is additive.
+   /// message. A build that cannot place a row in one of these refuses it with
+   /// `not-on-this-platform` rather than putting it in the message menu.
    enum menu-target {
       /// A person, wherever one is right clicked: the member list, a message's author, a voice
       /// channel, a DM.
@@ -187,15 +187,8 @@ interface ui {
    }
 
    /// A row in the context menu on something that is not a message, under Discord's own rows.
-   /// The menu closes on press.
-   record menu-action {
-      row: choice,
-      priority: s32,
-      /// Asks `menu-handler.menu-action-visible` each time the menu opens.
-      conditional: bool,
-      /// Makes the row a submenu.
-      children: list<choice>,
-   }
+   /// Uses the same shape as `message-action`, with callbacks on `menu-handler`.
+   type menu-action = message-action;
 
    /// Dropping it takes the row down.
    resource action;

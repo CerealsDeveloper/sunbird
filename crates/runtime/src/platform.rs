@@ -419,8 +419,8 @@ pub struct WasmAction {
    pub plugin:      String,
    pub row:         ChoiceSpec,
    pub priority:    i32,
-   /// Shown only where [`crate::wasm_action_visible`] (or, for the other
-   /// menus, [`crate::wasm_menu_asked`]) says so.
+   /// Shown only where [`crate::wasm_action_asked`] (or, for the other
+   /// menus, [`crate::wasm_menu_asked`]) answers `Some(true)`.
    pub conditional: bool,
    /// A submenu on Desktop.
    pub children:    Vec<ChoiceSpec>,
@@ -767,7 +767,9 @@ pub trait Platform: Sync {
       Err(UiRefusal::NotOnThisPlatform)
    }
 
-   fn action_added(&self, _action: &WasmAction) {}
+   fn action_added(&self, _action: &WasmAction) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
 
    fn action_removed(&self, _action: &WasmAction) {}
 

@@ -146,14 +146,30 @@ static MENU_SYMS: OnceLock<MenuSymbols> = OnceLock::new();
 /// detour without one has nowhere to send the call.
 static ROWS_ORIG: [OnceLock<MenuRowsFn>; 3] =
    [OnceLock::new(), OnceLock::new(), OnceLock::new()];
-static USER_ORIG: OnceLock<BuildTargetFn> = OnceLock::new();
-static CHANNEL_ORIG: OnceLock<BuildTargetFn> = OnceLock::new();
-static GUILD_ORIG: OnceLock<BuildTargetFn> = OnceLock::new();
+static TARGET_ORIG: [OnceLock<BuildTargetFn>; 3] =
+   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+static TARGET_ROWS_SLOT: [OnceLock<usize>; 3] =
+   [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
 thread_local! {
-   /// What the menu being built is on. The rows step is shared by every menu
-   /// Discord draws, so only the builder can say.
-   static BUILDING: std::cell::Cell<Option<Target>> = const { std::cell::Cell::new(None) };
+   /// `(rows_slot, target)` of the menu currently being built. Only the
+   /// matching rows step consumes it so another menu's step cannot steal it.
+   static BUILDING: std::cell::Cell<Option<(usize, Target)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether this build hooked the menu for `target`.
+pub fn supports(target: MenuTarget) -> bool {
+   match target {
+      MenuTarget::Message => MENU_SYMS.get().is_some(),
+      MenuTarget::User => TARGET_ORIG[0].get().is_some(),
+      MenuTarget::Channel => TARGET_ORIG[1].get().is_some(),
+      MenuTarget::Guild => TARGET_ORIG[2].get().is_some(),
+   }
+}
+
+/// Whether at least one of the non-message context menus was hooked.
+pub fn supports_target_menus() -> bool {
+   TARGET_ORIG.iter().any(|slot| slot.get().is_some())
 }
 
 /// What a menu is on, which is what its rows act on.
@@ -424,6 +440,10 @@ fn merge() {
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .clear();
+   LABELS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clear();
    if len > 0 {
       ensure_worker();
    }
@@ -484,20 +504,17 @@ fn ensure_worker() -> &'static mpsc::Sender<PendingClick> {
                   // alone, so its press arrives with a message or not at all.
                   (Some(Owner::Tab(_)), None) | (None, _) => {},
                }
-               // A press is what changes the state a row's label and its
-               // showing are read from, so the answers for the thing this
-               // menu was on are asked for again rather than waited out.
-               if message.is_none() {
-                  let on = click.target.id();
-                  LABELS
-                     .lock()
-                     .unwrap_or_else(PoisonError::into_inner)
-                     .retain(|key, _| key.1 != on);
-                  ASKED
-                     .lock()
-                     .unwrap_or_else(PoisonError::into_inner)
-                     .retain(|key, _| key.1 != on);
-               }
+               // A press can change the state a row's label and visibility read
+               // from, so drop cached answers for this target immediately.
+               let on = click.target.id();
+               LABELS
+                  .lock()
+                  .unwrap_or_else(PoisonError::into_inner)
+                  .invalidate_target(on);
+               ASKED
+                  .lock()
+                  .unwrap_or_else(PoisonError::into_inner)
+                  .invalidate_target(on);
             }
          });
       tx
@@ -781,78 +798,68 @@ fn install_target_menus(image: &Image<'static>, ix: &crate::located::LazyIndex<'
       },
    };
    // The rows steps come first: without one a builder's detour has nothing to
-   // append to, so the menus are better left alone. Windows shares a single
-   // step between the three, Linux compiles one per menu, and a second hook on
-   // one address is refused, so each distinct step is hooked once.
-   let mut steps = menus.rows.to_vec();
-   steps.sort_unstable();
-   steps.dedup();
-   let detours = [
-      menu_rows_detour as *const () as usize,
-      menu_rows_detour_second as *const () as usize,
-      menu_rows_detour_third as *const () as usize,
+   // append to. Windows shares one or two steps across the three menus while
+   // Linux can compile one per menu, and ShadowHook refuses a second hook on
+   // one address, so each distinct step is hooked once.
+   let mut unique = menus.rows.to_vec();
+   unique.sort_unstable();
+   unique.dedup();
+   let row_detours = [
+      rows_detour::<0> as *const () as usize,
+      rows_detour::<1> as *const () as usize,
+      rows_detour::<2> as *const () as usize,
    ];
-   for (slot, &step) in steps.iter().enumerate() {
+   let mut hooked_rows = Vec::with_capacity(unique.len());
+   for (slot, &step) in unique.iter().enumerate() {
       // SAFETY: runs from `prepare` before Discord threads execute; the detour
       // matches the step's sret ABI and forwards every argument.
-      let hooked = unsafe {
+      if let Some(rows) = unsafe {
          crate::hook::<MenuRowsFn>(
             image,
             step,
-            detours[slot],
+            row_detours[slot],
             "desktop context menu: menu rows hook failed",
          )
-      };
-      match hooked {
-         Some(rows) => {
-            let _ = ROWS_ORIG[slot].set(rows);
-         },
-         None => return,
+      } {
+         let _ = ROWS_ORIG[slot].set(rows);
+         hooked_rows.push((step, slot));
       }
    }
-   for (what, build, detour, orig) in [
-      (
-         "person",
-         menus.user,
-         user_menu_detour as *const () as usize,
-         &USER_ORIG,
-      ),
-      (
-         "channel",
-         menus.channel,
-         channel_menu_detour as *const () as usize,
-         &CHANNEL_ORIG,
-      ),
-      (
-         "server",
-         menus.guild,
-         guild_menu_detour as *const () as usize,
-         &GUILD_ORIG,
-      ),
-   ] {
-      // SAFETY: as above; both builders take their target's id by value in
-      // the first argument after the return slot, which `menu::target_menus`
+   let builder_detours = [
+      target_detour::<0> as *const () as usize,
+      target_detour::<1> as *const () as usize,
+      target_detour::<2> as *const () as usize,
+   ];
+   for (kind_idx, (what, build, rows_step)) in [
+      ("person", menus.user, menus.rows[0]),
+      ("channel", menus.channel, menus.rows[1]),
+      ("server", menus.guild, menus.rows[2]),
+   ]
+   .into_iter()
+   .enumerate()
+   {
+      let Some(&(_, rows_slot)) = hooked_rows.iter().find(|&&(addr, _)| addr == rows_step) else {
+         continue;
+      };
+      // SAFETY: as above; each builder takes its target's id by value in the
+      // first argument after the return slot, which `menu::target_menus`
       // checked, and the detour forwards all eight.
       if let Some(build_fn) = unsafe {
          crate::hook::<BuildTargetFn>(
             image,
             build,
-            detour,
+            builder_detours[kind_idx],
             &format!("desktop context menu: {what} menu hook failed"),
          )
       } {
-         let _ = orig.set(build_fn);
+         let _ = TARGET_ROWS_SLOT[kind_idx].set(rows_slot);
+         let _ = TARGET_ORIG[kind_idx].set(build_fn);
          log::info!("desktop context menu: hooked the {what} menu @ {build:#x}");
       }
    }
 }
 
-/// Runs `build` with `target` held for the rows step, which is where the rows
-/// go in. A menu nobody has a row for costs one thread-local write.
-#[expect(clippy::too_many_arguments, reason = "the builders' own arity")]
-unsafe fn building(
-   build: BuildTargetFn,
-   target: Target,
+unsafe extern "C" fn target_detour<const KIND: usize>(
    sret: *mut c_void,
    id: u64,
    a2: usize,
@@ -862,68 +869,25 @@ unsafe fn building(
    s2: u64,
    s3: u64,
 ) -> *mut c_void {
-   let held = BUILDING.replace((active(target.kind()) > 0).then_some(target));
+   let (Some(&build), Some(&rows_slot)) = (TARGET_ORIG[KIND].get(), TARGET_ROWS_SLOT[KIND].get())
+   else {
+      return sret;
+   };
+   let target = match KIND {
+      0 => Target::User(id),
+      1 => Target::Channel(id),
+      _ => Target::Guild(id),
+   };
+   let held = BUILDING.replace((active(target.kind()) > 0).then_some((rows_slot, target)));
    // SAFETY: forwards all arguments verbatim to the original builder.
    let out = unsafe { build(sret, id, a2, a3, s0, s1, s2, s3) };
    BUILDING.set(held);
    out
 }
 
-unsafe extern "C" fn user_menu_detour(
-   sret: *mut c_void,
-   id: u64,
-   a2: usize,
-   a3: usize,
-   s0: u64,
-   s1: u64,
-   s2: u64,
-   s3: u64,
-) -> *mut c_void {
-   let Some(&build) = USER_ORIG.get() else {
-      return sret;
-   };
-   // SAFETY: forwarded to the original builder.
-   unsafe { building(build, Target::User(id), sret, id, a2, a3, s0, s1, s2, s3) }
-}
-
-unsafe extern "C" fn channel_menu_detour(
-   sret: *mut c_void,
-   id: u64,
-   a2: usize,
-   a3: usize,
-   s0: u64,
-   s1: u64,
-   s2: u64,
-   s3: u64,
-) -> *mut c_void {
-   let Some(&build) = CHANNEL_ORIG.get() else {
-      return sret;
-   };
-   // SAFETY: forwarded to the original builder.
-   unsafe { building(build, Target::Channel(id), sret, id, a2, a3, s0, s1, s2, s3) }
-}
-
-unsafe extern "C" fn guild_menu_detour(
-   sret: *mut c_void,
-   id: u64,
-   a2: usize,
-   a3: usize,
-   s0: u64,
-   s1: u64,
-   s2: u64,
-   s3: u64,
-) -> *mut c_void {
-   let Some(&build) = GUILD_ORIG.get() else {
-      return sret;
-   };
-   // SAFETY: forwarded to the original builder.
-   unsafe { building(build, Target::Guild(id), sret, id, a2, a3, s0, s1, s2, s3) }
-}
-
 /// Appends the plugin rows to the items a builder just finished, which is the
-/// last moment they are still a `Vec<MenuItem>`. One detour per hooked step,
-/// since each needs its own original to forward to.
-unsafe extern "C" fn menu_rows_detour(
+/// last moment they are still a `Vec<MenuItem>`.
+unsafe extern "C" fn rows_detour<const SLOT: usize>(
    sret: *mut c_void,
    items: *mut RawMenuVec,
    a2: usize,
@@ -933,67 +897,19 @@ unsafe extern "C" fn menu_rows_detour(
    s2: u64,
    s3: u64,
 ) -> *mut c_void {
-   // SAFETY: forwarded to the original step.
-   unsafe { rows_step(0, sret, items, a2, a3, s0, s1, s2, s3) }
-}
-
-unsafe extern "C" fn menu_rows_detour_second(
-   sret: *mut c_void,
-   items: *mut RawMenuVec,
-   a2: usize,
-   a3: usize,
-   s0: u64,
-   s1: u64,
-   s2: u64,
-   s3: u64,
-) -> *mut c_void {
-   // SAFETY: forwarded to the original step.
-   unsafe { rows_step(1, sret, items, a2, a3, s0, s1, s2, s3) }
-}
-
-unsafe extern "C" fn menu_rows_detour_third(
-   sret: *mut c_void,
-   items: *mut RawMenuVec,
-   a2: usize,
-   a3: usize,
-   s0: u64,
-   s1: u64,
-   s2: u64,
-   s3: u64,
-) -> *mut c_void {
-   // SAFETY: forwarded to the original step.
-   unsafe { rows_step(2, sret, items, a2, a3, s0, s1, s2, s3) }
-}
-
-/// What every rows detour does, with `slot` saying which original to call.
-///
-/// # Safety
-///
-/// Entered from a hooked rows step, with its arguments.
-#[expect(clippy::too_many_arguments, reason = "the step's own arity")]
-unsafe fn rows_step(
-   slot: usize,
-   sret: *mut c_void,
-   items: *mut RawMenuVec,
-   a2: usize,
-   a3: usize,
-   s0: u64,
-   s1: u64,
-   s2: u64,
-   s3: u64,
-) -> *mut c_void {
-   let Some(&rows) = ROWS_ORIG[slot].get() else {
+   let Some(&rows) = ROWS_ORIG[SLOT].get() else {
       return sret;
    };
-   // Taken, not read: every other menu's rows step reaches this too, and the
-   // target is only good for the one call its builder left it for.
-   if let Some(target) = BUILDING.take()
-      && !items.is_null()
-      && let Some(menu) = MENU_SYMS.get()
+   if !items.is_null()
+      && let Some((expected, target)) = BUILDING.get()
+      && expected == SLOT
    {
-      let _ = std::panic::catch_unwind(|| {
-         append_plugin_actions(menu, items, target);
-      });
+      BUILDING.set(None);
+      if let Some(menu) = MENU_SYMS.get() {
+         let _ = std::panic::catch_unwind(|| {
+            append_plugin_actions(menu, items, target);
+         });
+      }
    }
    // SAFETY: forwards all arguments verbatim to the original rows step.
    unsafe { rows(sret, items, a2, a3, s0, s1, s2, s3) }
@@ -1037,49 +953,102 @@ pub fn menu_message(id: u64) -> Option<String> {
       .map(|(.., json)| json.clone())
 }
 
-/// A conditional row's last answer and when it was last used, by row and
-/// target id.
-type Answers = HashMap<(u64, u64), (bool, std::time::Instant)>;
+/// GPUI rebuilds an open menu every frame, so cached visibility and submenu
+/// labels are reused across frames for this window without re-querying the
+/// guest on every frame.
+const ASKED_FRESH: std::time::Duration = std::time::Duration::from_millis(500);
 
-/// What a conditional row last answered for the thing a menu is on.
-static ASKED: LazyLock<Mutex<Answers>> = LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// GPUI rebuilds an open menu every frame, so one answer serves them all and
-/// the plugin is asked once per opening: a longer gap means it was reopened.
-const ASKED_FRESH: std::time::Duration = std::time::Duration::from_secs(1);
-
-/// Answers past this many things are forgotten, oldest first.
+/// Hard cap on cached `(action_id, target_id)` entries.
 const ASKED_MAX: usize = 256;
 
-/// Whether `action`'s row shows, asking `ask` at most once per menu opening.
+/// Short-lived cache keyed by `(action_id, target_id)` with an invalidation
+/// epoch so an unlocked guest call that raced with a click or action change
+/// cannot write stale state back.
+struct MenuCache<V> {
+   epoch: u64,
+   map:   HashMap<(u64, u64), (V, std::time::Instant)>,
+}
+
+impl<V> MenuCache<V> {
+   fn new() -> Self {
+      Self {
+         epoch: 0,
+         map:   HashMap::new(),
+      }
+   }
+
+   fn clear(&mut self) {
+      self.epoch = self.epoch.wrapping_add(1);
+      self.map.clear();
+   }
+
+   fn invalidate_target(&mut self, target_id: u64) {
+      self.epoch = self.epoch.wrapping_add(1);
+      self.map.retain(|key, _| key.1 != target_id);
+   }
+
+   fn fresh(&self, key: &(u64, u64), now: std::time::Instant) -> Option<&V> {
+      self
+         .map
+         .get(key)
+         .filter(|(_, at)| now.duration_since(*at) < ASKED_FRESH)
+         .map(|(val, _)| val)
+   }
+
+   fn insert_if_current(
+      &mut self,
+      epoch: u64,
+      key: (u64, u64),
+      value: V,
+      now: std::time::Instant,
+   ) {
+      if self.epoch != epoch {
+         return;
+      }
+      if self.map.len() >= ASKED_MAX {
+         self
+            .map
+            .retain(|_, (_, at)| now.duration_since(*at) < ASKED_FRESH);
+         if self.map.len() >= ASKED_MAX
+            && let Some(oldest) = self
+               .map
+               .iter()
+               .min_by_key(|(_, (_, at))| *at)
+               .map(|(key, _)| *key)
+         {
+            self.map.remove(&oldest);
+         }
+      }
+      self.map.insert(key, (value, now));
+   }
+}
+
+/// What a conditional row last answered for the thing a menu is on.
+static ASKED: LazyLock<Mutex<MenuCache<bool>>> = LazyLock::new(|| Mutex::new(MenuCache::new()));
+
+/// Whether `action`'s row shows, caching the answer across frame rebuilds.
 ///
-/// A plugin busy with an event of its own cannot be asked, and that is not a
-/// no: hiding the row on those frames is what made it flicker while the menu
-/// sat open and untouched. The last answer stands instead, and a row nobody
-/// has answered for yet shows, since it was registered to be shown.
+/// If the guest engine is busy or trapped (`None`), an already-cached answer
+/// for this target stands so an open menu row does not flicker, while an
+/// uncached conditional row stays hidden until its predicate approves it.
 fn shown(action: u64, target: Target, ask: impl FnOnce() -> Option<bool>) -> bool {
    let key = (action, target.id());
    let now = std::time::Instant::now();
-   {
-      let mut held = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
-      if let Some((answer, at)) = held.get_mut(&key)
-         && now.duration_since(*at) < ASKED_FRESH
-      {
-         *at = now;
-         return *answer;
+   let epoch = {
+      let held = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(&answer) = held.fresh(&key, now) {
+         return answer;
       }
-   }
-   // The guest call runs without the lock: it blocks, and another menu on
-   // another thread must not wait on it.
+      held.epoch
+   };
+   // The guest call runs without the lock so another menu or worker click does
+   // not wait on it.
    let fresh = ask();
    let mut held = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
    let Some(answer) = fresh else {
-      return held.get(&key).is_none_or(|(answer, _)| *answer);
+      return held.map.get(&key).is_some_and(|(answer, _)| *answer);
    };
-   if held.len() >= ASKED_MAX {
-      held.retain(|_, (_, at)| now.duration_since(*at) < ASKED_FRESH);
-   }
-   held.insert(key, (answer, now));
+   held.insert_if_current(epoch, key, answer, now);
    answer
 }
 
@@ -1118,13 +1087,13 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
                })
             },
             (Owner::Tab(_), _) => true,
-            (Owner::Js, Target::Message { id, channel }) => {
-               phoenix_runtime::engine().is_none_or(|engine| {
+            (Owner::Js, Target::Message { id, channel }) => shown(action.id, target, || {
+               phoenix_runtime::try_engine().map(|engine| {
                   crate::js::ui::check_action_visible(&engine, action.id, id, channel)
                })
-            },
+            }),
             (Owner::Js, _) => shown(action.id, target, || {
-               phoenix_runtime::engine().map(|engine| {
+               phoenix_runtime::try_engine().map(|engine| {
                   crate::js::ui::check_menu_visible(&engine, action.id, kind, target.id())
                })
             }),
@@ -1150,22 +1119,30 @@ fn append_plugin_actions(syms: &MenuSymbols, vec: *mut RawMenuVec, target: Targe
          .iter()
          .filter(|child| child.parent == Some(action.id))
          .peekable();
-      let items: Vec<RawMenuItem> = if children.peek().is_none() {
-         action_item(syms, action, target).into_iter().collect()
-      } else if let Some(item) = syms
+      if children.peek().is_none() {
+         if let Some(mut item) = action_item(syms, action, target) {
+            // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
+            unsafe { (syms.vec_push)(vec, &raw mut item) };
+         }
+      } else if let Some(mut item) = syms
          .submenu
          .and_then(|submenu| submenu_item(syms, &submenu, action, target))
       {
-         vec![item]
-      } else {
-         // Without one of Discord's submenus to copy, the children go flat.
-         children
-            .filter_map(|child| action_item(syms, child, target))
-            .collect()
-      };
-      for mut item in items {
          // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
          unsafe { (syms.vec_push)(vec, &raw mut item) };
+      } else {
+         // Without one of Discord's submenus to copy, the children go flat.
+         let mut inline: Vec<ActionMeta> = children.cloned().collect();
+         relabel(&mut inline, PendingSubmenu {
+            parent: action.id,
+            target,
+         });
+         for child in &inline {
+            if let Some(mut item) = action_item(syms, child, target) {
+               // SAFETY: `vec_push` copies one `MenuItem`, which fits `item`.
+               unsafe { (syms.vec_push)(vec, &raw mut item) };
+            }
+         }
       }
    }
 }
@@ -1291,18 +1268,16 @@ fn submenu_item(
 
 /// A submenu's rows as the plugin labels them now, by parent row and the id
 /// of the thing the menu is on.
-type Labels = HashMap<(u64, u64), (Vec<ChoiceSpec>, std::time::Instant)>;
-
-static LABELS: LazyLock<Mutex<Labels>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static LABELS: LazyLock<Mutex<MenuCache<Vec<ChoiceSpec>>>> =
+   LazyLock::new(|| Mutex::new(MenuCache::new()));
 
 /// Gives `children` the labels the plugin would write for the thing this menu
 /// is on, so a row can read "Unfavorite" rather than "Favorite".
 ///
 /// Discord rebuilds an open submenu as often as an open menu, so the answer
-/// is kept for one opening the way [`shown`] keeps its own, and the rows the
-/// plugin registered stand whenever it answers nothing, answers an empty
-/// list, or answers a list of another length, which would mean it is
-/// describing a different menu.
+/// is kept briefly the way [`shown`] keeps its own, and the rows the plugin
+/// registered stand whenever it answers nothing, answers an empty list, or
+/// answers a list of another length.
 fn relabel(children: &mut [ActionMeta], pending: PendingSubmenu) {
    let (target, key) = (pending.target, (pending.parent, pending.target.id()));
    if matches!(target, Target::Message { .. }) {
@@ -1312,35 +1287,39 @@ fn relabel(children: &mut [ActionMeta], pending: PendingSubmenu) {
       return;
    };
    let now = std::time::Instant::now();
-   let fresh = {
+   let epoch = {
+      let held = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
+      if let Some(rows) = held.fresh(&key, now) {
+         apply_relabel(children, rows);
+         return;
+      }
+      held.epoch
+   };
+   // The guest call runs without the lock so another menu or worker click does
+   // not wait on it.
+   let fresh = ask_children(owner, pending.parent, target);
+   let rows = {
       let mut held = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
-      match held.get_mut(&key) {
-         Some((rows, at)) if now.duration_since(*at) < ASKED_FRESH => {
-            *at = now;
-            rows.clone()
-         },
-         _ => {
-            // The guest call blocks, so it runs without the lock.
-            drop(held);
-            let Some(rows) = ask_children(owner, pending.parent, target) else {
-               return;
-            };
-            let mut held = LABELS.lock().unwrap_or_else(PoisonError::into_inner);
-            if held.len() >= ASKED_MAX {
-               held.retain(|_, (_, at)| now.duration_since(*at) < ASKED_FRESH);
-            }
-            held.insert(key, (rows.clone(), now));
-            rows
-         },
+      if let Some(rows) = fresh {
+         held.insert_if_current(epoch, key, rows.clone(), now);
+         rows
+      } else if let Some((cached, _)) = held.map.get(&key) {
+         cached.clone()
+      } else {
+         return;
       }
    };
-   if fresh.len() != children.len() {
+   apply_relabel(children, &rows);
+}
+
+fn apply_relabel(children: &mut [ActionMeta], rows: &[ChoiceSpec]) {
+   if rows.len() != children.len() {
       return;
    }
-   for (child, row) in children.iter_mut().zip(fresh) {
-      child.label = row.label;
-      child.icon = match row.icon {
-         Some(IconSpec::Mana(name)) => Some(name),
+   for (child, row) in children.iter_mut().zip(rows) {
+      child.label.clone_from(&row.label);
+      child.icon = match &row.icon {
+         Some(IconSpec::Mana(name)) => Some(name.clone()),
          Some(IconSpec::Svg(_) | IconSpec::Url(_)) | None => None,
       };
       child.danger = row.danger;
@@ -1356,7 +1335,7 @@ fn ask_children(owner: Owner, parent: u64, target: Target) -> Option<Vec<ChoiceS
          phoenix_runtime::wasm_menu_children(action, target.kind(), target.id())
       },
       Owner::Js => {
-         let engine = phoenix_runtime::engine()?;
+         let engine = phoenix_runtime::try_engine()?;
          crate::js::ui::menu_children(&engine, parent, target.kind(), target.id())
       },
       Owner::Tab(_) => None,
@@ -1392,14 +1371,16 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
       else {
          return;
       };
-      let actions: Vec<ActionMeta> = ACTIONS
-         .read()
-         .map_or_else(|_| Vec::new(), |guard| guard.clone());
-      let mut children = actions
-         .iter()
-         .filter(|child| child.parent == Some(pending.parent))
-         .cloned()
-         .collect::<Vec<_>>();
+      let mut children: Vec<ActionMeta> = ACTIONS.read().map_or_else(
+         |_| Vec::new(),
+         |guard| {
+            guard
+               .iter()
+               .filter(|child| child.parent == Some(pending.parent))
+               .cloned()
+               .collect()
+         },
+      );
       relabel(&mut children, pending);
       for child in &children {
          if let Some(mut item) = action_item(syms, child, pending.target) {
@@ -1425,22 +1406,21 @@ unsafe extern "C" fn build_submenu(out: *mut RawMenuVec, data: *const u64) -> *m
 mod arm64 {
    use std::{
       ffi::c_void,
-      sync::{
-         OnceLock,
-         atomic::Ordering,
-      },
+      sync::OnceLock,
    };
 
    use phoenix_hook::image::{
       Image,
       sret_caller,
    };
+   use phoenix_runtime::MenuTarget;
 
    use super::{
-      ACTIVE_COUNT,
       MENU_SYMS,
       MenuSymbols,
       RawMenuVec,
+      Target,
+      active,
       append_plugin_actions,
    };
 
@@ -1541,7 +1521,7 @@ mod arm64 {
       f3: f64,
    ) -> RawMenuVec {
       let orig = *ORIG.get().expect("the detour only runs once ORIG is set");
-      let active = ACTIVE_COUNT.load(Ordering::Acquire) > 0;
+      let active = active(MenuTarget::Message) > 0;
       let wanted = active || crate::double_click::pending();
       // The input is consumed by the builder, so its ids are read first.
       let ids = match (IDS.get(), input.is_null(), wanted) {
@@ -1584,7 +1564,10 @@ mod arm64 {
          }
          if active {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-               append_plugin_actions(syms, &raw mut out, message, channel);
+               append_plugin_actions(syms, &raw mut out, Target::Message {
+                  id:      message,
+                  channel,
+               });
             }));
          }
       }

@@ -584,14 +584,6 @@ pub fn wasm_decorate_with(decorator: u64, id: u64) -> Option<Rendered> {
    wasm::decorations::render_one(decorator, id)
 }
 
-/// Whether wasm action `action` shows for `message`, the message's JSON as
-/// Phoenix cached it. Blocks on its plugin, so call it off Discord's UI
-/// threads.
-#[must_use]
-pub fn wasm_action_visible(action: u64, message: &str) -> bool {
-   wasm::actions::visible(action, message)
-}
-
 /// Whether wasm action `action` shows on `message`, and `None` when the
 /// plugin could not be asked: busy with an event of its own, or gone. Blocks.
 #[must_use]

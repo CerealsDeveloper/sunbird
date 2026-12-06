@@ -1638,7 +1638,7 @@ declare namespace Phoenix {
       priority?: number;
       /// Asked once each time the menu opens, and never awaited: a promise
       /// counts as shown.
-      visible?(ctx: MenuContext): boolean;
+      visible?(ctx: MenuContext): boolean | Promise<boolean>;
       /// Required unless `children` is given.
       onPress?(ctx: MenuContext): void;
       /// Makes the row a submenu of these.

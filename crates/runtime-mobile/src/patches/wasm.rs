@@ -208,13 +208,13 @@ pub fn tab_contribution(tab: u64) -> Option<ContributionId> {
    contributions().get(&Owned::Tab(tab)).copied()
 }
 
-pub fn action_added(action: &WasmAction) {
+pub fn action_added(action: &WasmAction) -> Result<(), UiRefusal> {
    // Phones draw these menus too, but as sheets with no accessibility id of
    // their own and nothing in the tree naming the channel, server or person
-   // they were opened on, so the row stays off rather than landing in the
-   // message menu, where it would act on the wrong thing.
+   // they were opened on, so refuse them rather than landing them in the
+   // message menu.
    if action.target != MenuTarget::Message {
-      return;
+      return Err(UiRefusal::NotOnThisPlatform);
    }
    if !action.children.is_empty() {
       submenus().insert(action.id, Submenu {
@@ -233,6 +233,7 @@ pub fn action_added(action: &WasmAction) {
       priority:    action.priority,
       conditional: action.conditional,
    });
+   Ok(())
 }
 
 pub fn action_removed(action: &WasmAction) {
@@ -344,7 +345,8 @@ pub fn visible(contribution: ContributionId, message: Option<&str>) -> Option<Ou
    let Some(Owned::Action(action)) = owner(contribution) else {
       return None;
    };
-   let shown = message.is_some_and(|message| phoenix_runtime::wasm_action_visible(action, message));
+   let shown = message
+      .is_some_and(|message| phoenix_runtime::wasm_action_asked(action, message).unwrap_or(false));
    Some(Outcome::Shown(shown))
 }
 

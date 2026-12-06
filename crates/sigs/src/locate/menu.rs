@@ -795,7 +795,12 @@ const MENU_HEAD: usize = 64;
 fn target_menu(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
    let id = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
    let build = builder_of(ix, what, ids)?;
-   let steps = ix.func(build)?.flat_steps();
+   crate::locate::hookable(ix, build)?;
+   let func = ix.func(build)?;
+   if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
+      return Err(format!("the {what} menu takes more than eight arguments"));
+   }
+   let steps = func.flat_steps();
    let head = &steps[..steps.len().min(MENU_HEAD)];
    let mut by_value = true;
    flow::follow(ix.isa, head, id, |step, holds| {
@@ -823,30 +828,38 @@ fn target_menu(ix: &Index<'_>, what: &str, ids: &[&[u8]]) -> Found<usize> {
 fn menu_rows(ix: &Index<'_>, build: usize, item_size: usize) -> Found<usize> {
    let vec = ix.isa.slot_arg(0).ok_or("ISA has no first argument register")?;
    let walks = |callee: usize| {
-      ix.func(callee).is_ok_and(|func| {
-         let head = func.head(MENU_HEAD);
-         let reads_len = head.iter().any(|step| {
-            matches!(
-               step.op,
-               Op::Load {
-                  base,
-                  offset: 0x10,
-                  size: 8,
-                  ..
-               } if base == vec
-            )
-         });
-         // The stride reaches the decoder as the `lea` onto the next item, or
-         // as the size an allocation is asked for, never as the `imul`.
-         let strides = head.iter().any(|step| {
-            match step.op {
-               Op::Offset { offset, .. } => usize::try_from(offset).is_ok_and(|at| at == item_size),
-               Op::Imm { value, .. } => usize::try_from(value).is_ok_and(|size| size == item_size),
-               _ => false,
+      crate::locate::hookable(ix, callee).is_ok()
+         && ix.func(callee).is_ok_and(|func| {
+            if crate::locate::stack_arity(ix, &func).is_some_and(|args| args > 8) {
+               return false;
             }
-         });
-         reads_len && strides
-      })
+            let head = func.head(MENU_HEAD);
+            let reads_len = head.iter().any(|step| {
+               matches!(
+                  step.op,
+                  Op::Load {
+                     base,
+                     offset: 0x10,
+                     size: 8,
+                     ..
+                  } if base == vec
+               )
+            });
+            // The stride reaches the decoder as the `lea` onto the next item, or
+            // as the size an allocation is asked for, never as the `imul`.
+            let strides = head.iter().any(|step| {
+               match step.op {
+                  Op::Offset { offset, .. } => {
+                     usize::try_from(offset).is_ok_and(|at| at == item_size)
+                  },
+                  Op::Imm { value, .. } => {
+                     usize::try_from(value).is_ok_and(|size| size == item_size)
+                  },
+                  _ => false,
+               }
+            });
+            reads_len && strides
+         })
    };
    let mut calls = ix.func(build)?.calls();
    calls.sort_unstable();
@@ -880,6 +893,9 @@ fn menu_rows(ix: &Index<'_>, build: usize, item_size: usize) -> Found<usize> {
 /// builder calls.
 #[cfg(desktop_locators)]
 pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
+   if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+      return Err("target context menus are x86-64 only".to_owned());
+   }
    let user = target_menu(ix, "user", &[b"GuildUserContextMenu", b"DMUserContextMenu"])?;
    let channel = target_menu(ix, "channel", &[
       b"COLLAPSE_ALL_CATEGORIES",

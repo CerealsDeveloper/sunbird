@@ -1357,8 +1357,12 @@ impl Platform for Desktop {
       Ok(u32::try_from(picked).ok())
    }
 
-   fn action_added(&self, action: &WasmAction) {
+   fn action_added(&self, action: &WasmAction) -> Result<(), UiRefusal> {
+      if !context_menu::supports(action.target) {
+         return Err(UiRefusal::NotOnThisPlatform);
+      }
       context_menu::wasm_added(action);
+      Ok(())
    }
 
    fn action_removed(&self, action: &WasmAction) {

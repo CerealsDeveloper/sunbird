@@ -43,7 +43,7 @@ use crate::{
 };
 
 struct Registration {
-   action:  WasmAction,
+   id:      u64,
    session: Weak<Session>,
    tag:     u32,
 }
@@ -55,7 +55,7 @@ pub struct Action(WasmAction);
 
 impl Drop for Action {
    fn drop(&mut self) {
-      lock(&REGISTRATIONS).retain(|registration| registration.action.id != self.0.id);
+      lock(&REGISTRATIONS).retain(|registration| registration.id != self.0.id);
       if let Some(platform) = crate::platform() {
          platform.action_removed(&self.0);
       }
@@ -88,37 +88,42 @@ impl Guest {
       })
    }
 
-   pub(crate) fn add_action(
+   fn register_action(
       &mut self,
       tag: u32,
+      target: MenuTarget,
       action: ui::MessageAction,
    ) -> Result<Resource<Action>, ui::UiError> {
       static NEXT: AtomicU64 = AtomicU64::new(1);
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       let action = WasmAction {
-         id:          NEXT.fetch_add(1, Ordering::Relaxed),
-         plugin:      self.plugin.name.clone(),
-         row:         self.choice(action.row)?,
-         priority:    action.priority,
+         id: NEXT.fetch_add(1, Ordering::Relaxed),
+         plugin: self.plugin.name.clone(),
+         row: self.choice(action.row)?,
+         priority: action.priority,
          conditional: action.conditional,
-         children:    action
-            .children
-            .into_iter()
-            .map(|child| self.choice(child))
-            .collect::<Result<_, _>>()?,
-         target:      MenuTarget::Message,
+         children: self.choices(action.children)?,
+         target,
       };
-      let resource = self
-         .table
-         .push(Action(action.clone()))
-         .map_err(|_| ui::UiError::Failed)?;
+      platform.action_added(&action).map_err(refusal)?;
+      let Ok(resource) = self.table.push(Action(action.clone())) else {
+         platform.action_removed(&action);
+         return Err(ui::UiError::Failed);
+      };
       lock(&REGISTRATIONS).push(Registration {
-         action: action.clone(),
+         id: action.id,
          session: self.session.clone(),
          tag,
       });
-      platform.action_added(&action);
       Ok(resource)
+   }
+
+   pub(crate) fn add_action(
+      &mut self,
+      tag: u32,
+      action: ui::MessageAction,
+   ) -> Result<Resource<Action>, ui::UiError> {
+      self.register_action(tag, MenuTarget::Message, action)
    }
 
    /// A row in one of the menus about a single thing, which only Desktop
@@ -129,32 +134,7 @@ impl Guest {
       target: ui::MenuTarget,
       action: ui::MenuAction,
    ) -> Result<Resource<Action>, ui::UiError> {
-      static NEXT: AtomicU64 = AtomicU64::new(1 << 32);
-      let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
-      let action = WasmAction {
-         id:          NEXT.fetch_add(1, Ordering::Relaxed),
-         plugin:      self.plugin.name.clone(),
-         row:         self.choice(action.row)?,
-         priority:    action.priority,
-         conditional: action.conditional,
-         children:    action
-            .children
-            .into_iter()
-            .map(|child| self.choice(child))
-            .collect::<Result<_, _>>()?,
-         target:      from_wit(target),
-      };
-      let resource = self
-         .table
-         .push(Action(action.clone()))
-         .map_err(|_| ui::UiError::Failed)?;
-      lock(&REGISTRATIONS).push(Registration {
-         action: action.clone(),
-         session: self.session.clone(),
-         tag,
-      });
-      platform.action_added(&action);
-      Ok(resource)
+      self.register_action(tag, from_wit(target), action)
    }
 
    pub(crate) fn choices(&self, options: Vec<ui::Choice>) -> Result<Vec<ChoiceSpec>, ui::UiError> {
@@ -204,7 +184,7 @@ impl<T: Send> ui::HostWithStore<T> for HasSelf<Guest> {
 fn registered(id: u64) -> Option<(Arc<Session>, u32)> {
    lock(&REGISTRATIONS)
       .iter()
-      .find(|registration| registration.action.id == id)
+      .find(|registration| registration.id == id)
       .and_then(|registration| Some((registration.session.upgrade()?, registration.tag)))
 }
 
@@ -317,11 +297,6 @@ pub fn asked(id: u64, message: &str) -> Option<bool> {
    });
    lease.end();
    shown
-}
-
-#[must_use]
-pub fn visible(id: u64, message: &str) -> bool {
-   asked(id, message).unwrap_or(false)
 }
 
 const fn from_wit(target: ui::MenuTarget) -> MenuTarget {
