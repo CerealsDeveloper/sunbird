@@ -62,6 +62,11 @@ pub struct Desktop<'js> {
    pub actions:          RefCell<Vec<DesktopAction<'js>>>,
    /// Active `phoenix.ui.openPage` button callbacks, keyed by button ID.
    pub page_buttons:     RefCell<HashMap<u64, (u64, String, Function<'js>)>>,
+   /// The handler of a page's or floating panel's slider, range, switch or
+   /// field, keyed by the page and the section's place in it. Not by a fresh
+   /// id per redraw like the buttons: a drag or a keystroke holds one
+   /// callback across the redraws it causes, so the key has to outlive them.
+   pub page_controls:    RefCell<HashMap<(u64, usize), (String, Function<'js>)>>,
    /// `phoenix.ui.notify` `onPress` callbacks, keyed by banner ID.
    pub notices:          RefCell<HashMap<u64, (String, Function<'js>)>>,
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
@@ -165,6 +170,15 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       .borrow_mut()
       .retain(|_, (plugin, _)| plugin != name);
    crate::notices::remove_plugin(name);
+   registry
+      .borrow_mut()
+   registry
+      .page_controls
+      .borrow_mut()
+      .retain(|_, (plugin, _)| plugin != name);
+   registry
+      .borrow_mut()
+      .retain(|_, (plugin, _)| plugin != name);
 
    let mut pickers = registry.emoji_pickers.borrow_mut();
    pickers.retain(|(_, plugin)| plugin != name);

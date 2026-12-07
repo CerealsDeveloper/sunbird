@@ -167,6 +167,10 @@ fn col_ok() -> u32 {
 #[derive(Clone)]
 pub struct ModalButton {
    pub label:    String,
+   /// Drawn before the label, or as the whole button where the label is
+   /// empty. Discord's own `Button` has no icon field the locators reach,
+   /// so one that asks for an icon is built here instead.
+   pub icon:     Option<IconSpec>,
    pub danger:   bool,
    /// Drawn as the page's main action.
    pub primary:  bool,
@@ -226,6 +230,26 @@ pub enum ModalSection {
       multiline:   bool,
       on_change:   Arc<dyn Fn(String) + Send + Sync>,
    },
+   /// A track with a thumb dragged along it, as a fraction from 0 to 1. The
+   /// page is rebuilt from its spec every frame, so `on_slide` replaces the
+   /// page with the new value, and while a hand holds the thumb the drag's
+   /// own value is drawn in place of the spec's ([`crate::slider`]).
+   Slider {
+      title:    Option<String>,
+      /// Drawn at the row's right end, like a percentage.
+      readout:  Option<String>,
+      value:    f32,
+      on_slide: crate::slider::OnSlide,
+   },
+   /// Two thumbs on one track under one readout, the low end kept under the
+   /// high one.
+   Range {
+      title:    Option<String>,
+      readout:  Option<String>,
+      low:      f32,
+      high:     f32,
+      on_slide: crate::slider::OnSlide,
+   },
    /// A wasm plugin's node tree, drawn as built, reporting to `on_event`.
    Tree {
       page:     u64,
@@ -252,6 +276,33 @@ pub enum ModalSection {
 pub struct PageModalSpec {
    pub title:    String,
    pub sections: Vec<ModalSection>,
+   /// Where each section sits and how wide it may grow, by its place in
+   /// `sections`. Shorter than `sections`, empty included: what it does not
+   /// reach takes the whole body's width.
+   pub frames:   Vec<SectionFrame>,
+}
+
+/// Where a section sits across the body and how wide it may grow. The host
+/// caps nothing on its own: `max_width` is only ever what a plugin asked
+/// for.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct SectionFrame {
+   pub align:     SectionAlign,
+   pub max_width: Option<f32>,
+}
+
+/// Where a section sits in the body's width.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum SectionAlign {
+   /// Across the whole body, where a section sits with no align of its own.
+   #[default]
+   Stretch,
+   Left,
+   Center,
+   Right,
+   /// First child to the left edge, last to the right. Only a row of
+   /// buttons draws this; anything else takes [`SectionAlign::Stretch`].
+   Spread,
 }
 
 /// A native `phoenix.ui.choose` / `showSheet` dialog whose answer a waiting
@@ -905,6 +956,8 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
 
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static NEXT_PAGE_ID: AtomicU64 = AtomicU64::new(1);
+
+}
 static ACTIVE_MODAL: LazyLock<Mutex<ModalState>> = LazyLock::new(|| Mutex::new(ModalState::empty()));
 
 struct ActiveGuard(MutexGuard<'static, ModalState>);
@@ -1092,7 +1145,7 @@ type PageJob = Box<dyn FnOnce() + Send>;
 
 /// Runs page text box edits and presses on one thread in the order the frames
 /// saw them, so a page never rebuilds from two threads at once.
-fn page_work(job: impl FnOnce() + Send + 'static) {
+pub fn page_work(job: impl FnOnce() + Send + 'static) {
    static WORKER: OnceLock<Option<mpsc::Sender<PageJob>>> = OnceLock::new();
    let worker = WORKER.get_or_init(|| {
       let (tx, rx) = mpsc::channel::<PageJob>();
@@ -1235,6 +1288,24 @@ enum ModalAction {
 
 static MODAL_ACTIONS: LazyLock<Mutex<Vec<ModalAction>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
+/// Drops last frame's actions and thumbs, which the elements that carried
+/// their indices go with. A page is built either from the workspace overlay
+/// or from the Settings layer, and panels only from the former, so both
+/// call this and the millisecond keeps one frame from dropping what the
+/// other just registered.
+fn start_frame() {
+   static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
+   let now = gpui::now_ms();
+   if LAST.swap(now, Ordering::Relaxed) == now {
+      return;
+   }
+   MODAL_ACTIONS
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .clear();
+   crate::slider::clear_grabs();
+}
+
 fn register_modal_action(action: ModalAction) -> u64 {
    let mut list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
    let id = list.len() as u64;
@@ -1267,6 +1338,9 @@ static SWALLOW_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(swallow_press as *const c_vo
 /// A press on a plain element on a page, like a dropdown's picker. It is
 /// zero-sized, so the [`ModalAction`]'s id plus one rides in its data pointer.
 static MODAL_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(modal_press as *const c_void);
+
+/// A press on a slider's thumb, which carries the thumb's index plus one.
+static THUMB_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(thumb_press as *const c_void);
 
 pub const PHASE_BUBBLE: u8 = 0;
 pub const PHASE_CAPTURE: u8 = 1;
@@ -1429,6 +1503,7 @@ unsafe fn modal_press(
 ) {
    let _ = std::panic::catch_unwind(|| {
       if phase != PHASE_BUBBLE || !hovered(hitbox, window) || active_modal().active.is_none() {
+      {
          return;
       }
       if let Some(ModalAction::PageButton(cb)) = lookup_modal_action((data as u64).wrapping_sub(1))
@@ -1845,6 +1920,7 @@ pub fn open_choice(
             let picked = Arc::clone(&choice);
             ModalButton {
                label:    option.label,
+               icon:     None,
                danger:   option.danger,
                primary:  false,
                on_press: Arc::new(move || {
@@ -1859,7 +1935,11 @@ pub fn open_choice(
       });
    }
    set_active(ActiveModal::Choice {
-      spec: PageModalSpec { title, sections },
+      spec: PageModalSpec {
+         title,
+         sections,
+         frames: Vec::new(),
+      },
       choice: Arc::clone(&choice),
       under,
    });
@@ -2777,7 +2857,15 @@ unsafe extern "C" fn overlay_render_detour(
       return out;
    }
    gpui::with_app(app, || {
+      start_frame();
+      // Before the page is built, so this frame draws where the pointer is.
+      let sliding = crate::slider::step();
       push_modal(sret, window, cx);
+      if sliding {
+         schedule_next_frame(window, app);
+      }
+            }
+      }
       // Banners go here even while Settings is open and draws its own copy over
       // itself: this one lies right under it, and is already there the moment
       // Settings closes instead of after `SETTINGS_RECENT_MS`.
@@ -2906,6 +2994,7 @@ unsafe extern "C" fn settings_layer_detour(
    }
    let _ = std::panic::catch_unwind(|| {
       let (scrim, notices) = gpui::with_app(app, || {
+         start_frame();
          let scrim = if modal {
             build_overlay(window, app)
          } else {
@@ -3342,42 +3431,105 @@ fn numbered_code_box(
    Some(box_div)
 }
 
+   width: BodyWidth,
+) -> Option<RawDiv> {
+}
+
+) -> Option<RawDiv> {
+   }
+}
+
 #[expect(clippy::too_many_lines, reason = "one arm per section kind")]
 fn build_page_body(
    msym: &ModalSymbols,
    spec: &PageModalSpec,
    page: u64,
+   // How wide the body is drawn, which a slider's track maps a drag to.
+   width: BodyWidth,
    window: *mut c_void,
    app: *mut c_void,
 ) -> Option<RawDiv> {
    let mut body = gpui::v_stack(14.0)?;
    gpui::style_div(&mut body, |s| s.length(s.at.size[0], W_FULL));
    for (sec_idx, section) in spec.sections.iter().enumerate() {
+      let frame = spec.frames.get(sec_idx).copied().unwrap_or_default();
       match section {
          ModalSection::Buttons { title, buttons } => {
             let mut block = titled_block(8.0, None, title.as_deref())?;
-            let mut row = gpui::h_row(8.0, false)?;
+            let mut row = gpui::h_row(8.0, frame.align == SectionAlign::Spread)?;
             gpui::style_div(&mut row, |s| s.set(s.at.flex_wrap, FLEX_WRAP));
             for (btn_idx, b) in buttons.iter().enumerate() {
-               row = push_modal_button(
-                  row,
-                  &format!("sunbird-modal-btn-{sec_idx}-{btn_idx}"),
-                  &b.label,
-                  if b.danger {
-                     BtnVariant::Critical
-                  } else if b.primary {
-                     BtnVariant::Primary
-                  } else {
-                     BtnVariant::Secondary
-                  },
-                  BtnSize::Small,
-                  ModalAction::PageButton(Arc::clone(&b.on_press)),
-               );
+               let style = if b.danger {
+                  ButtonStyle::Danger
+               } else if b.primary {
+                  ButtonStyle::Primary
+               } else {
+                  ButtonStyle::Secondary
+               };
+               let drawn = b.icon.as_ref().and_then(|icon| {
+                     &b.label,
+                  )
+               });
+               row = if let Some(btn) = drawn {
+                  gpui::push_div(row, btn)
+               } else {
+                  let variant = match style {
+                     ButtonStyle::Danger => BtnVariant::Critical,
+                     ButtonStyle::Primary => BtnVariant::Primary,
+                     _ => BtnVariant::Secondary,
+                  };
+                  push_modal_button(
+                     row,
+                     &format!("sunbird-modal-btn-{sec_idx}-{btn_idx}"),
+                     &b.label,
+                     variant,
+                     ModalAction::PageButton(Arc::clone(&b.on_press)),
+                  )
+               };
             }
             block = gpui::push_div(block, row);
-            body = gpui::push_div(body, block);
+            body = push_section(body, block, frame);
          },
          ModalSection::Footer(_) | ModalSection::Dialog { .. } => {},
+         ModalSection::Slider {
+            title,
+            readout,
+            value,
+            on_slide,
+         } => {
+            let row = slider_row(&SliderRow {
+               page,
+               section: sec_idx,
+               title: title.as_deref(),
+               readout: readout.as_deref(),
+               low: *value,
+               high: *value,
+               range: false,
+               width: width.within(frame.max_width),
+               on_slide,
+            })?;
+            body = push_section(body, row, frame);
+         },
+         ModalSection::Range {
+            title,
+            readout,
+            low,
+            high,
+            on_slide,
+         } => {
+            let row = slider_row(&SliderRow {
+               page,
+               section: sec_idx,
+               title: title.as_deref(),
+               readout: readout.as_deref(),
+               low: *low,
+               high: *high,
+               range: true,
+               width: width.within(frame.max_width),
+               on_slide,
+            })?;
+            body = push_section(body, row, frame);
+         },
          ModalSection::Text { title, text } => {
             let mut block = titled_block(6.0, None, title.as_deref())?;
             for line in text.lines() {
@@ -3385,7 +3537,7 @@ fn build_page_body(
                   block = gpui::push_div(block, d);
                }
             }
-            body = gpui::push_div(body, block);
+            body = push_section(body, block, frame);
          },
          ModalSection::Notice {
             title,
@@ -3424,7 +3576,7 @@ fn build_page_body(
                   block = gpui::push_div(block, paragraph);
                }
             }
-            body = gpui::push_div(body, block);
+            body = push_section(body, block, frame);
          },
          ModalSection::Code {
             title,
@@ -3437,7 +3589,7 @@ fn build_page_body(
             if let Some(code_box) = build_code_box(msym, &id, text, *monospace, *highlight) {
                block = push_code_box(block, code_box, &id, page, sec_idx as u64);
             }
-            body = gpui::push_div(body, block);
+            body = push_section(body, block, frame);
          },
          ModalSection::Switch {
             id,
@@ -3455,7 +3607,7 @@ fn build_page_body(
                &raw const MODAL_SWITCH_VTBL,
                action,
             ) {
-               body = gpui::push_div(body, row);
+               body = push_section(body, row, frame);
             }
          },
          ModalSection::Select {
@@ -3477,7 +3629,7 @@ fn build_page_body(
                toggle,
                options,
             };
-            body = gpui::push_div(body, select.push(block));
+            body = push_section(body, select.push(block), frame);
          },
          ModalSection::Field {
             id,
@@ -3495,7 +3647,7 @@ fn build_page_body(
                on_change,
             };
             let block = field_block(window, app, label, description.as_deref(), &field)?;
-            body = gpui::push_div(body, block);
+            body = push_section(body, block, frame);
          },
          ModalSection::Tree {
             page,
@@ -3510,12 +3662,21 @@ fn build_page_body(
                app,
             };
             if let Some(div) = tree.build(root) {
-               body = gpui::push_div(body, div);
+               body = push_section(body, div, frame);
             }
          },
       }
    }
    Some(body)
+}
+
+
+}
+
+}
+
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Discord's own single select where this build has one, else Sunbird's
@@ -3587,6 +3748,66 @@ struct Tree<'a> {
    app:      *mut c_void,
 }
 
+/// A button with an icon on it, which Discord's own `Button` has no field
+/// for: a row of the icon and the label, drawn like the variant it asked
+/// for and pressed the way a select's rows are. None when the icon does
+/// not resolve or this build cannot take one, and then the caller draws
+/// Discord's own button instead.
+fn icon_button(
+   label: &str,
+   icon: &IconSpec,
+   style: ButtonStyle,
+   active: bool,
+   disabled: bool,
+   on_press: OnPress,
+) -> Option<RawDiv> {
+   if !gpui::supports_push_any() {
+      return None;
+   }
+   let path = crate::icons::path(icon)?;
+   let pal = crate::mana_theme::sunbird_palette();
+   let filled = active || matches!(style, ButtonStyle::Primary);
+   let text = match style {
+      ButtonStyle::Danger if !filled => crate::mana_theme::color_to_hsla(pal.danger, None),
+      // On the accent, Discord's own primary label is white.
+      _ if filled => [0.0, 0.0, 1.0, 1.0],
+      _ => crate::mana_theme::color_to_hsla(pal.text, None),
+   };
+   let mut row = gpui::h_row(6.0, false)?;
+   let icon_only = matches!(style, ButtonStyle::Icon) || label.is_empty();
+   };
+   gpui::style_div(&mut row, |s| {
+      s.lengths(
+         &s.at.corner_radii,
+         gpui_px(if matches!(style, ButtonStyle::Pill) { 999.0 } else { 6.0 }),
+      );
+      s.float(s.at.flex_shrink, 0.0);
+      if disabled {
+         s.float(s.at.opacity, 0.5);
+      }
+      if filled {
+         s.solid_background(crate::mana_theme::color_to_hsla(pal.accent, None));
+      } else if !matches!(style, ButtonStyle::Ghost) {
+         // Not `bg_code`: a panel's card is already that, and a button
+         // the same colour as what it sits on reads as no button at all.
+         s.solid_background(crate::mana_theme::color_to_hsla(pal.border, Some(0.45)));
+         s.lengths(&s.at.border_widths, gpui_px(1.0));
+         s.hsla(
+            s.at.border_color,
+            crate::mana_theme::color_to_hsla(pal.border, Some(0.85)),
+         );
+      }
+   });
+   if !gpui::push_any(&mut row, &mut glyph) {
+      return None;
+   }
+      row = gpui::push_div(row, line);
+   }
+   let action = register_modal_action(ModalAction::PageButton(on_press));
+   gpui::pointing(&mut row);
+   listen_mouse_down(&mut row, (action + 1) as *mut u8, &MODAL_PRESS_VTBL).then_some(row)
+}
+
 impl Tree<'_> {
    fn id(&self, node: &PageNode) -> String {
       format!("sunbird-tree-{}-{}", self.page, node.key)
@@ -3652,11 +3873,15 @@ impl Tree<'_> {
          PageKind::Text { text, style, color } => self.text(node, text, *style, *color),
          PageKind::Button {
             label,
+            icon,
+            icon,
             style,
             active,
             disabled,
-            ..
-         } => self.button(node, label, *style, *active, *disabled),
+         } => icon
+            .as_ref()
+            .and_then(|icon| self.icon_button(node, label, icon, *style, *active, *disabled))
+            .or_else(|| self.button(node, label, *style, *active, *disabled)),
          PageKind::Input {
             text,
             placeholder,
@@ -3965,6 +4190,49 @@ impl Tree<'_> {
       Some(push_modal_button(wrap, &self.id(node), label, variant, BtnSize::Small, action))
    }
 
+      &self,
+      node: &PageNode,
+      label: &str,
+      style: ButtonStyle,
+      disabled: bool,
+   ) -> Option<RawDiv> {
+      };
+      });
+      } else {
+      };
+      }
+      if disabled {
+      }
+      let on_event = Arc::clone(self.on_event);
+      let key = node.key;
+   }
+
+   /// [`icon_button`] for a node, pressed as its key.
+   fn icon_button(
+      &self,
+      node: &PageNode,
+      label: &str,
+      icon: &IconSpec,
+      style: ButtonStyle,
+      active: bool,
+      disabled: bool,
+   ) -> Option<RawDiv> {
+      let on_event = Arc::clone(self.on_event);
+      let key = node.key;
+      icon_button(
+         label,
+         icon,
+         style,
+         active,
+         disabled,
+         Arc::new(move || {
+            if !disabled {
+               on_event(PageEvent::Pressed(key));
+            }
+         }),
+      )
+   }
+
    fn input(
       &self,
       node: &PageNode,
@@ -4039,6 +4307,242 @@ struct PageFieldSpec<'a> {
    placeholder: &'static str,
    multiline:   bool,
    on_change:   &'a Arc<dyn Fn(String) + Send + Sync>,
+}
+
+/// What a page's body is wide inside the card Discord sizes itself, which
+/// nothing here reads back. Only a slider's feel depends on it: a drag maps
+const PAGE_WIDTH: f32 = 420.0;
+
+/// How wide the body a page draws into is.
+#[derive(Clone, Copy)]
+pub enum BodyWidth {
+   /// Exactly this many pixels, so a track spans the whole body.
+   Known(f32),
+   /// As wide as its own content, so its width is not known before it is
+   /// laid out: a track takes these pixels of its own rather than stretching
+   /// to a width no drag could map to.
+   Fitted(f32),
+}
+
+impl BodyWidth {
+   const fn px(self) -> f32 {
+      match self {
+         Self::Known(px) | Self::Fitted(px) => px,
+      }
+   }
+
+   const fn stretches(self) -> bool {
+      matches!(self, Self::Known(_))
+   }
+
+   /// The width left for a section its frame caps, which a track has to
+   /// know: it spans what a drag maps pointer travel against.
+   const fn within(self, cap: Option<f32>) -> Self {
+      let Some(cap) = cap else {
+         return self;
+      };
+      match self {
+         Self::Known(px) => Self::Known(px.min(cap)),
+         Self::Fitted(px) => Self::Fitted(px.min(cap)),
+      }
+   }
+}
+
+/// The track's height, and twice the thumb's radius.
+const TRACK_PX: f32 = 6.0;
+const THUMB_PX: f32 = 14.0;
+
+/// What [`slider_row`] draws, gathered so the two section kinds share it.
+struct SliderRow<'a> {
+   page:     u64,
+   section:  usize,
+   title:    Option<&'a str>,
+   readout:  Option<&'a str>,
+   low:      f32,
+   high:     f32,
+   range:    bool,
+   width:    BodyWidth,
+   on_slide: &'a crate::slider::OnSlide,
+}
+
+/// Pushes a section into the body the way its frame asks: capped at a width
+/// the plugin set, and pushed to one side when it no longer fills the body.
+fn push_section(body: RawDiv, mut section: RawDiv, frame: SectionFrame) -> RawDiv {
+   // Taffy's `JustifyContent`, as the align constants in `gpui.rs` are.
+   const JUSTIFY_START: u8 = 0;
+   const JUSTIFY_END: u8 = 1;
+   const JUSTIFY_CENTER: u8 = 4;
+
+   if frame == SectionFrame::default() {
+      return gpui::push_div(body, section);
+   }
+   if let Some(px) = frame.max_width {
+      gpui::style_div(&mut section, |s| {
+         s.length(s.at.max_size[0], gpui_px(px));
+      });
+   }
+   let justify = match frame.align {
+      SectionAlign::Left => JUSTIFY_START,
+      SectionAlign::Center => JUSTIFY_CENTER,
+      SectionAlign::Right => JUSTIFY_END,
+      // Stretch is the body's own layout, and a spread row handled itself.
+      SectionAlign::Stretch | SectionAlign::Spread => return gpui::push_div(body, section),
+   };
+   let Some(mut row) = gpui::h_row(0.0, false) else {
+      return gpui::push_div(body, section);
+   };
+   gpui::style_div(&mut row, |s| {
+      s.length(s.at.size[0], W_FULL);
+      s.set(s.at.justify_content, justify);
+   });
+   gpui::push_div(body, gpui::push_div(row, section))
+}
+
+/// A title and readout over a track with one or two thumbs. The values drawn
+/// are the drag's while a hand holds a thumb, so the page's own spec never
+/// pulls it back mid-drag.
+fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
+   let pal = crate::mana_theme::sunbird_palette();
+   let (low, high) = crate::slider::live(row.page, row.section).unwrap_or((row.low, row.high));
+   let (low, high) = (low.clamp(0.0, 1.0), high.clamp(0.0, 1.0));
+   let mut block = gpui::v_stack(6.0)?;
+   gpui::style_div(&mut block, |s| s.length(s.at.size[0], W_FULL));
+   if row.title.is_some() || row.readout.is_some() {
+      let mut head = gpui::h_row(8.0, true)?;
+      gpui::style_div(&mut head, |s| s.length(s.at.size[0], W_FULL));
+      if let Some(line) = row.title.and_then(|title| plain_text_div(title, None, 13.5)) {
+         head = gpui::push_div(head, line);
+      }
+      if let Some(line) = row
+         .readout
+         .and_then(|readout| plain_text_div(readout, Some(col_muted()), 12.0))
+      {
+         head = gpui::push_div(head, line);
+      }
+      block = gpui::push_div(block, head);
+   }
+   // Everything on the track is positioned from its left edge as a fraction
+   // of it, and nothing on it takes part in the row's layout. Laid out in a
+   // flex row instead, the thumbs' own pixels push the bars out of place and
+   // the bars shrink to fit, so a fill saturates before its value reaches
+   // the end and a thumb drifts when the other one moves.
+   let mut track = gpui::raw_div()?;
+   gpui::style_div(&mut track, |s| {
+      if row.width.stretches() {
+         s.length(s.at.size[0], W_FULL);
+      } else {
+         // A body of unknown width would stretch the track to something a
+         s.length(s.at.size[0], gpui_px(row.width.px()));
+      }
+      s.length(s.at.size[1], gpui_px(THUMB_PX));
+   });
+   let (start, span) = if row.range { (low, high - low) } else { (0.0, low) };
+   track = gpui::push_div(track, rail(0.0, 1.0, false, &pal)?);
+   track = gpui::push_div(track, rail(start, span, true, &pal)?);
+   track = gpui::push_div(track, thumb(row, crate::slider::Thumb::Low, low, &pal)?);
+   if row.range {
+      track = gpui::push_div(track, thumb(row, crate::slider::Thumb::High, high, &pal)?);
+   }
+   block = gpui::push_div(block, track);
+   Some(block)
+}
+
+/// A piece of the track from `start` spanning `span`, both fractions of its
+/// width: the groove when not `filled`, the accented part when it is.
+fn rail(
+   start: f32,
+   span: f32,
+   filled: bool,
+   pal: &crate::mana_theme::SunbirdPalette,
+) -> Option<RawDiv> {
+   let mut part = gpui::raw_div()?;
+   gpui::style_div(&mut part, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[3], gpui::fraction(start.clamp(0.0, 1.0)));
+      s.length(s.at.inset[0], gpui_px((THUMB_PX - TRACK_PX) / 2.0));
+      s.length(s.at.size[0], gpui::fraction(span.clamp(0.0, 1.0)));
+      s.length(s.at.size[1], gpui_px(TRACK_PX));
+      s.lengths(&s.at.corner_radii, gpui_px(TRACK_PX / 2.0));
+      s.solid_background(if filled {
+         crate::mana_theme::color_to_hsla(pal.accent, None)
+      } else {
+         crate::mana_theme::color_to_hsla(pal.border, Some(0.5))
+      });
+   });
+   Some(part)
+}
+
+/// One grabbable thumb, registered so its press names the track it belongs
+/// to. It hangs off a zero-width anchor at its value, so its centre sits
+/// exactly where the value is and the bars under it are left alone.
+fn thumb(
+   row: &SliderRow<'_>,
+   which: crate::slider::Thumb,
+   // Where it is drawn, which is the drag's value while one is live.
+   value: f32,
+   pal: &crate::mana_theme::SunbirdPalette,
+) -> Option<RawDiv> {
+   let index = crate::slider::add_grab(crate::slider::Grab {
+      page:     row.page,
+      section:  row.section,
+      thumb:    which,
+      range:    row.range,
+      span:     row.width.px().max(1.0),
+      low:      row.low,
+      high:     row.high,
+      on_slide: Arc::clone(row.on_slide),
+   });
+   let mut div = gpui::raw_div()?;
+   gpui::style_div(&mut div, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[3], gpui_px(-THUMB_PX / 2.0));
+      s.length(s.at.inset[0], gpui_px(0.0));
+      s.length(s.at.size[0], gpui_px(THUMB_PX));
+      s.length(s.at.size[1], gpui_px(THUMB_PX));
+      s.lengths(&s.at.corner_radii, gpui_px(THUMB_PX / 2.0));
+      s.lengths(&s.at.border_widths, gpui_px(1.0));
+      s.hsla(
+         s.at.border_color,
+         crate::mana_theme::color_to_hsla(pal.accent, None),
+      );
+      s.solid_background(crate::mana_theme::color_to_hsla(pal.text, None));
+   });
+   gpui::pointing(&mut div);
+   // The data pointer is the grab's index plus one, as page presses do, since
+   // zero is the null a listener is never given.
+   if !listen_mouse_down(&mut div, (index + 1) as *mut u8, &THUMB_PRESS_VTBL) {
+      return None;
+   }
+   let mut anchor = gpui::raw_div()?;
+   gpui::style_div(&mut anchor, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[3], gpui::fraction(value.clamp(0.0, 1.0)));
+      s.length(s.at.inset[0], gpui_px(0.0));
+      s.length(s.at.size[0], gpui_px(0.0));
+      s.length(s.at.size[1], gpui_px(THUMB_PX));
+   });
+   Some(gpui::push_div(anchor, div))
+}
+
+/// Starts a thumb's drag, which [`crate::slider::step`] then follows.
+unsafe fn thumb_press(
+   data: *const u8,
+   _event: *const c_void,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase == PHASE_BUBBLE && hovered(hitbox, window) {
+         crate::slider::start((data as usize).wrapping_sub(1));
+      }
+   });
+}
+
+   gpui::style_div(&mut div, |s| {
+   });
+   }
 }
 
 /// A column `gap` apart headed by `label` and a muted `description`, the
@@ -4222,10 +4726,6 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       schedule_next_frame(window, app);
    }
 
-   MODAL_ACTIONS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clear();
    let append = |div: &mut RawDiv, child: RawDiv| {
       *div = gpui::push_div(std::mem::replace(div, RawDiv::zeroed()), child);
    };
@@ -4241,7 +4741,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       Vec<RawButton>,
    ) = match modal_snapshot {
       Snapshot::Page(spec) => {
-         let body = build_page_body(msym, &spec, instance_id, window, app);
+         let body =
          let buttons = spec.sections.iter().filter_map(|section| {
             match section {
                ModalSection::Footer(buttons) => Some(buttons),
@@ -4338,8 +4838,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          let spec = PageModalSpec {
             title: spec.title,
             sections,
+            frames: Vec::new(),
          };
-         let body = build_page_body(msym, &spec, instance_id, window, app);
+         let body =
          (spec.title, None, 2, body, footer)
       },
       Snapshot::CodeEditor(ed) => {

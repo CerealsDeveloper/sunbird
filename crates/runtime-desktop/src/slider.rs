@@ -1,0 +1,177 @@
+//! The drag behind a page's slider and two-thumb range sections.
+//!
+//! GPUI hands a listener mouse-down only, so a thumb follows the OS pointer
+//! between frames the way a floating panel does. A page is rebuilt from its
+//! spec every frame, so the value under the pointer also has to override that
+//! spec until the button comes up, or the thumb would snap back to whatever
+//! the plugin last set and fight the hand holding it.
+
+use std::{
+   sync::{
+      Arc,
+      Mutex,
+      MutexGuard,
+      PoisonError,
+   },
+   time::{
+      Duration,
+      Instant,
+   },
+};
+
+/// How long a released thumb keeps the value it was dropped at before the
+/// page's own spec takes over again. The plugin hears the last value on a
+/// worker thread and redraws from it, which lands a frame or two later, and
+/// without this grace the thumb flicks back to the old value in between.
+const SETTLE: Duration = Duration::from_millis(400);
+
+/// Which end of a range a drag holds. A plain slider holds [`Thumb::Low`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Thumb {
+   Low,
+   High,
+}
+
+/// Takes the pair a drag moved to, as fractions from 0 to 1. A plain slider
+/// gets its value twice.
+pub type OnSlide = Arc<dyn Fn(f32, f32) + Send + Sync>;
+
+
+/// A thumb this frame drew, which its press listener names by index.
+#[derive(Clone)]
+pub struct Grab {
+   pub page:     u64,
+   pub section:  usize,
+   pub thumb:    Thumb,
+   pub range:    bool,
+   /// How many pixels the track spans, so pointer travel maps to 0 to 1.
+   pub span:     f32,
+   pub low:      f32,
+   pub high:     f32,
+   pub on_slide: OnSlide,
+}
+
+struct Slide {
+   grab: Grab,
+   /// Pointer x when the press landed.
+   from: f32,
+   /// Where the thumbs are now.
+   at:   (f32, f32),
+   /// What the plugin was last told, so a still hand says nothing.
+   sent: (f32, f32),
+   /// When the button came up, after which the value holds for [`SETTLE`].
+   done: Option<Instant>,
+}
+
+static GRABS: Mutex<Vec<Grab>> = Mutex::new(Vec::new());
+static SLIDE: Mutex<Option<Slide>> = Mutex::new(None);
+
+fn grabs() -> MutexGuard<'static, Vec<Grab>> {
+   GRABS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn slide() -> MutexGuard<'static, Option<Slide>> {
+   SLIDE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Drops last frame's thumbs, like the page actions they are drawn beside.
+pub fn clear_grabs() {
+   grabs().clear();
+}
+
+/// Registers a thumb this frame drew and returns its index, which rides in
+/// its listener's data pointer.
+pub fn add_grab(grab: Grab) -> usize {
+   let mut grabs = grabs();
+   grabs.push(grab);
+   grabs.len() - 1
+}
+
+/// Starts a drag from the thumb at `index`, as its press listener saw it.
+pub fn start(index: usize) {
+   let Some(pointer) = phoenix_ui_desktop::pointer() else {
+      return;
+   };
+   let grabs = grabs();
+   let Some(grab) = grabs.get(index) else {
+      return;
+   };
+   let at = (grab.low, grab.high);
+   let grab = grab.clone();
+   drop(grabs);
+   *slide() = Some(Slide {
+      grab,
+      from: pointer.x,
+      at,
+      sent: at,
+      done: None,
+   });
+   // Nothing else repaints while the pointer sits on a page, so the first
+   // frame of the drag has to be asked for here.
+   crate::modal::refresh_overlays();
+}
+
+/// What the section at `page` and `section` is drawn with while a hand holds
+/// one of its thumbs, or just after letting go, in place of the plugin's own
+/// values.
+pub fn live(page: u64, section: usize) -> Option<(f32, f32)> {
+   let held = slide();
+   let found = held
+      .as_ref()
+      .filter(|slide| {
+         slide.grab.page == page
+            && slide.grab.section == section
+            && slide.done.is_none_or(|done| done.elapsed() < SETTLE)
+      })
+      .map(|slide| slide.at);
+   drop(held);
+   found
+}
+
+   let held = slide();
+   drop(held);
+   found
+}
+
+/// Advances a drag from the pointer and reports whether one is still live, so
+/// the frame asks for the next one. Runs before the page is built, so this
+/// frame already draws where the pointer is.
+pub fn step() -> bool {
+   let mut guard = slide();
+   let Some(live) = guard.as_mut() else {
+      return false;
+   };
+   // The value a released thumb keeps is only worth drawing for a moment.
+   if let Some(done) = live.done {
+      if done.elapsed() >= SETTLE {
+         *guard = None;
+      }
+      return false;
+   }
+   // Without a pointer reader on this OS a thumb cannot be dragged at all.
+   let Some(pointer) = phoenix_ui_desktop::pointer() else {
+      *guard = None;
+      return false;
+   };
+   let moved = (pointer.x - live.from) / live.grab.span.max(1.0);
+      (Thumb::Low, false) => (value(live.grab.low), value(live.grab.low)),
+      // The ends hold each other apart rather than crossing, since the
+      // readout beside them reads low to high.
+      (Thumb::Low, true) => (value(live.grab.low).min(live.grab.high), live.grab.high),
+      (Thumb::High, _) => (live.grab.low, value(live.grab.high).max(live.grab.low)),
+   };
+   // A released thumb reports once more even if it did not move on this
+   // step, so a plugin that only watches the end of a drag sees where it
+   // landed.
+   let up = !pointer.primary_down;
+   if up {
+      live.done = Some(Instant::now());
+   }
+   if live.at != live.sent || up {
+      live.sent = live.at;
+      let (report, at) = (Arc::clone(&live.grab.on_slide), live.at);
+      drop(guard);
+      crate::modal::page_work(move || report(at.0, at.1));
+   }
+   !up
+}
