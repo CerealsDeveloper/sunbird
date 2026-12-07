@@ -34,6 +34,7 @@ mod emoji;
 #[cfg(x86_desktop)]
 mod favorite_media;
 mod fetch;
+mod floating_panels;
 mod folder_icons;
 mod forward;
 mod frames;
@@ -131,6 +132,7 @@ use phoenix_runtime::{
    ChoiceSpec,
    Decoration,
    Error,
+   FloatingPanelLook,
    Here,
    Holding,
    IconSpec,
@@ -206,6 +208,29 @@ static MOUNTED: LazyLock<Mutex<HashMap<u64, MountSlot>>> = LazyLock::new(Mutex::
 /// The modal each open wasm page is drawn in, by the page's id.
 static PAGES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
 
+/// What a wasm plugin's `floating-panel` record draws around its nodes.
+const fn panel_chrome(look: &FloatingPanelLook) -> floating_panels::Chrome {
+   floating_panels::Chrome {
+      drag_anywhere: look.drag_anywhere,
+      minimizable:   look.minimizable,
+      closable:      look.closable,
+      max_height:    match look.max_height {
+         phoenix_runtime::PanelHeight::Standard => floating_panels::Height::Default,
+         phoenix_runtime::PanelHeight::Fixed(px) => floating_panels::Height::Fixed(px),
+         phoenix_runtime::PanelHeight::Fit => floating_panels::Height::Fit,
+      },
+      width:         match look.width {
+         phoenix_runtime::PanelWidth::Standard => floating_panels::Width::Default,
+         phoenix_runtime::PanelWidth::Fixed(px) => floating_panels::Width::Fixed(px),
+         phoenix_runtime::PanelWidth::Fit => floating_panels::Width::Fit,
+      },
+      min_width:     look.min_width,
+      max_width:     look.max_width,
+   }
+}
+
+}
+
 /// Wasm page `id` as a modal page holding its tree.
 fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
    let mut root = page.root.clone();
@@ -273,6 +298,9 @@ fn footer_buttons(id: u64, node: &PageNode, buttons: &mut Vec<modal::ModalButton
       let (key, disabled) = (node.key, *disabled);
       buttons.push(modal::ModalButton {
          label:    label.clone(),
+         // Discord's own dialog button, which takes neither of these.
+         icon:     None,
+         size:     None,
          danger:   *style == ButtonStyle::Danger && !disabled,
          primary:  (*style == ButtonStyle::Primary || *active) && !disabled,
          on_press: Arc::new(move || {
@@ -1001,6 +1029,44 @@ impl Platform for Desktop {
       user_panel::remove(&[id]);
    }
 
+   fn open_floating_panel(
+      &self,
+      id: u64,
+      page: &PageSpec,
+      look: &FloatingPanelLook,
+   ) -> Result<(), UiRefusal> {
+      if !modal::hooked() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      let dismissed: Arc<dyn Fn() + Send + Sync> =
+         Arc::new(move || phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed));
+      floating_panels::open(
+         id,
+         // A wasm plugin's panels close with its page resources, not by
+         // owner, and no plugin is named the empty string.
+         "",
+         page_modal(id, page),
+         floating_panels::Look {
+            at:        look.at.unwrap_or((24.0, 80.0)),
+            minimized: look.minimized,
+            chrome:    panel_chrome(look),
+            on_close:  Some(dismissed),
+         },
+      );
+      Ok(())
+   }
+
+   fn set_floating_panel(&self, id: u64, look: &FloatingPanelLook) -> Result<(), UiRefusal> {
+      if !floating_panels::set_chrome(id, panel_chrome(look)) {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      floating_panels::set_minimized(id, look.minimized);
+      if let Some(at) = look.at {
+         floating_panels::move_to(id, at);
+      }
+      Ok(())
+   }
+
    fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
       if !modal::hooked() {
          return Err(UiRefusal::NotFoundInThisBuild);
@@ -1022,6 +1088,9 @@ impl Platform for Desktop {
    }
 
    fn update_page(&self, id: u64, page: &PageSpec) {
+      if floating_panels::update(id, page_modal(id, page)) {
+         return;
+      }
       let shown = PAGES
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
@@ -1033,6 +1102,9 @@ impl Platform for Desktop {
    }
 
    fn close_page(&self, id: u64) {
+      if floating_panels::close(id) {
+         return;
+      }
       let shown = PAGES
          .lock()
          .unwrap_or_else(PoisonError::into_inner)

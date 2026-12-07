@@ -44,6 +44,16 @@ use crate::{
    toolbar,
 };
 
+/// What a floating panel's plugin asked to hear about it. The panel itself
+/// lives in `crate::floating_panels`, which only knows ids.
+pub struct PanelHandlers<'js> {
+   /// The plugin that opened it, so unloading one takes its panels with it.
+   pub plugin:      String,
+   pub on_close:    Option<Function<'js>>,
+   pub on_move:     Option<Function<'js>>,
+   pub on_minimize: Option<Function<'js>>,
+}
+
 /// What plugins registered with the desktop UI, kept in the runtime's userdata
 /// next to the core's registry.
 #[derive(Default)]
@@ -69,6 +79,8 @@ pub struct Desktop<'js> {
    pub page_controls:    RefCell<HashMap<(u64, usize), (String, Function<'js>)>>,
    /// `phoenix.ui.notify` `onPress` callbacks, keyed by banner ID.
    pub notices:          RefCell<HashMap<u64, (String, Function<'js>)>>,
+   /// `phoenix.ui.showFloatingPanel` panels, keyed by floating panel id.
+   pub floating_panels:  RefCell<HashMap<u64, PanelHandlers<'js>>>,
    /// `phoenix.messages.onEmojiPick` handlers by id and plugin. Desktop has
    /// no picker presses to give them, only the unlock they turn on.
    pub emoji_pickers:    RefCell<Vec<(u64, String)>>,
@@ -171,7 +183,9 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       .retain(|_, (plugin, _)| plugin != name);
    crate::notices::remove_plugin(name);
    registry
+      .floating_panels
       .borrow_mut()
+      .retain(|_, handlers| handlers.plugin != name);
    registry
       .page_controls
       .borrow_mut()
@@ -179,6 +193,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    registry
       .borrow_mut()
       .retain(|_, (plugin, _)| plugin != name);
+   crate::floating_panels::close_owner(name);
 
    let mut pickers = registry.emoji_pickers.borrow_mut();
    pickers.retain(|(_, plugin)| plugin != name);

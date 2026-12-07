@@ -1664,6 +1664,19 @@ declare namespace Phoenix {
     close(): void;
   }
 
+  interface FloatingPanelHandle {
+    /// The floating panel's id, which also numbers the buttons its sections draw.
+    id: number;
+    /// Replaces its sections (and its title, when given), and any of the chrome options
+    /// `showFloatingPanel` takes: a change applies to the open panel at once, with no
+    /// reopening and no loss of where it sits. False once it is closed.
+    update(options: { title?: string; sections: PageSection[] } & FloatingPanelChrome): boolean;
+    /// Moves its top-left corner, in window points, kept far enough inside Discord's own
+    /// window that a corner stays grabbable.
+    move(x: number, y: number): boolean;
+    /// Collapses it to its header, or opens it again. False once it is closed.
+    minimize(minimized: boolean): boolean;
+    close(): boolean;
   }
 
     | {
@@ -1672,6 +1685,24 @@ declare namespace Phoenix {
       }
     | {
 
+  /// What a floating panel draws around its sections. Every one of these can be given to
+  /// `showFloatingPanel` and later to the handle's `update`.
+  interface FloatingPanelChrome {
+    /// Where a press starts a drag: its title bar by default, or anywhere on it with
+    /// `"panel"`, whose buttons and sliders stay usable since they take the press first.
+    drag?: "header" | "panel";
+    /// Whether its header draws the collapse and close controls, both by default. Without
+    /// them only the plugin can collapse or close it.
+    minimizable?: boolean;
+    closable?: boolean;
+    maxHeight?: number | "fit";
+    /// A width in pixels (340 by default, which is what the sections are laid out for), or
+    /// `"fit"` to be as wide as its widest row, which is for a panel whose rows would
+    /// otherwise run off its right edge where nothing on them can be pressed.
+    width?: number | "fit";
+    /// What the width is held to. Nothing is capped unless the plugin caps it, so a fitted
+    /// panel is as narrow or as wide as its own content, wider than the screen included.
+    minWidth?: number;
     maxWidth?: number;
   }
 
@@ -1831,6 +1862,22 @@ declare namespace Phoenix {
     /// Pushes a full-screen native Phoenix page onto the active navigator with a header,
     /// working Back button/gesture, scrollable syntax-highlighted code sections, and action buttons.
     openPage(options: { title: string; sections: PageSection[] }): PageHandle;
+    /// Shows a floating panel over Discord's own window, drawn from the same sections as
+    /// `openPage`, dragged by its header and minimized or closed from it. Desktop only, and a
+    /// floating panel closes with the plugin that opened it. `x` and `y` are the window-relative points
+    showFloatingPanel(options: FloatingPanelChrome & {
+      title?: string;
+      sections: PageSection[];
+      x?: number;
+      y?: number;
+      minimized?: boolean;
+      /// Runs when its own close control was pressed, not when the plugin closed it.
+      onClose?(): void;
+      /// Runs when a drag of it ends, with where it was left, so a plugin can reopen it there.
+      onMove?(x: number, y: number): void;
+      /// Runs when its own collapse control was pressed.
+      onMinimize?(minimized: boolean): void;
+    }): FloatingPanelHandle;
     /// Hides every Phoenix view matching `accessibilityId` (e.g. `"composer.gift"` or
     /// `"Record Voice Message"`) by omitting it from its parent's child list. Call the returned
     /// function to restore it. Desktop only knows `"composer.gift"`, `"dm.call"` (which there

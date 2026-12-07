@@ -106,6 +106,9 @@ pub fn start(index: usize) {
       sent: at,
       done: None,
    });
+   // A press on a thumb reached the card under it as well, which would drag
+   // the whole floating panel along with the thumb.
+   crate::floating_panels::cancel_drag();
    // Nothing else repaints while the pointer sits on a page, so the first
    // frame of the drag has to be asked for here.
    crate::modal::refresh_overlays();
@@ -128,7 +131,11 @@ pub fn live(page: u64, section: usize) -> Option<(f32, f32)> {
    found
 }
 
+/// Whether a thumb is being dragged right now, which a floating panel asks
+/// before it starts a drag of its own.
+pub fn sliding() -> bool {
    let held = slide();
+   let found = held.as_ref().is_some_and(|slide| slide.done.is_none());
    drop(held);
    found
 }
