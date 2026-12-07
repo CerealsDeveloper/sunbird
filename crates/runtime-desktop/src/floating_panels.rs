@@ -45,6 +45,16 @@ const BODY_WIDTH: f32 = WIDTH - PADDING - PADDING;
 const MINIMIZED_WIDTH: f32 = 180.0;
 /// How much of a panel stays reachable when it is dragged past an edge.
 const KEEP_VISIBLE: f32 = 48.0;
+/// The header's height: its controls' line, taller than the title's.
+const HEADER_LINE: f32 = 20.0;
+const BODY_GAP: f32 = 10.0;
+const BORDER: f32 = 1.0;
+/// What a card takes beside its body, which a body the window caps has to
+/// leave room for.
+const CHROME_HEIGHT: f32 = BORDER + PADDING + HEADER_LINE + BODY_GAP + PADDING + BORDER;
+/// What a body keeps where the window leaves it less, since a sliver is still
+/// worth scrolling.
+const MIN_BODY: f32 = 80.0;
 const POSITION_ABSOLUTE: u8 = 1;
 const ALIGN_CENTER: u8 = 4;
 
@@ -164,6 +174,7 @@ pub struct Look {
 }
 
 /// Just over half the screen, as the panel this follows caps itself at 52vh.
+fn default_max_height() -> f32 {
    phoenix_ui_desktop::screen_size().map_or(520.0, |(_, height)| height * 0.52)
 }
 
@@ -324,8 +335,20 @@ fn clamp(at: (f32, f32), hold: f32) -> (f32, f32) {
    )
 }
 
+/// How tall the body may be drawn before it scrolls: the plugin's cap, or the
+/// room left under the card's top where the window leaves less, so a panel
+/// taller than the window scrolls instead of drawing rows off it. None is no
+/// cap asked for and no window to read.
+fn body_cap(panel: &Drawn) -> Option<f32> {
+   let room = phoenix_ui_desktop::window_size()
       .or_else(phoenix_ui_desktop::screen_size)
+      .map(|(_, height)| (height - panel.at.1 - CHROME_HEIGHT).max(MIN_BODY));
+   let asked = match panel.chrome.max_height {
+      Height::Fit => return room,
+      Height::Default => default_max_height(),
+      Height::Fixed(px) => px,
    };
+   Some(room.map_or(asked, |room| room.min(asked)))
 }
 
 /// What the body spans, which is only a slider's business: it maps pointer
@@ -534,6 +557,7 @@ unsafe fn panel_card(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Op
    let (id, minimized) = (panel.id, panel.minimized);
    let spec = &panel.spec;
    let pal = crate::mana_theme::sunbird_palette();
+   let mut card = gpui::v_stack(if minimized { 0.0 } else { BODY_GAP })?;
    gpui::style_div(&mut card, |s| {
       // Its own width, never squeezed into what is left of the window
       // beside it.
@@ -562,6 +586,7 @@ unsafe fn panel_card(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Op
          gpui_px(if minimized { 8.0 } else { PADDING }),
       );
       s.lengths(&s.at.corner_radii, gpui_px(8.0));
+      s.lengths(&s.at.border_widths, gpui_px(BORDER));
       s.hsla(
          s.at.border_color,
          crate::mana_theme::color_to_hsla(pal.border, Some(0.5)),
@@ -595,7 +620,9 @@ unsafe fn panel_card(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Op
       // which is what side by side panels need. Two that overlap both
       // scroll, since GPUI hands a scroll to every box under the pointer
       // and only an occluding hitbox would stop the one behind.
+      let body = match body_cap(panel) {
          },
+         None => body,
       };
       card = gpui::push_div(card, body);
    }
@@ -638,6 +665,7 @@ fn control(glyph: &str, argb: u32, id: u64, vtbl: &'static RcFnVtbl) -> Option<R
    let mut div = gpui::raw_div()?;
    gpui::style_div(&mut div, |s| {
       s.length(s.at.font_size, gpui_px(16.0));
+      s.length(s.at.line_height, gpui_px(HEADER_LINE));
       s.hsla(s.at.text_color, argb_to_hsla(argb));
       s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
    });

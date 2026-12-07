@@ -1670,6 +1670,9 @@ declare namespace Phoenix {
     /// them only the plugin can collapse or close it.
     minimizable?: boolean;
     closable?: boolean;
+    /// How tall its body may grow before it scrolls, in pixels, or `"fit"` to be as tall
+    /// as its sections instead. Just over half the screen by default. The bottom of
+    /// Discord's own window caps it either way, so no panel draws rows below it.
     maxHeight?: number | "fit";
     /// A width in pixels (340 by default, which is what the sections are laid out for), or
     /// `"fit"` to be as wide as its widest row, which is for a panel whose rows would
