@@ -193,11 +193,41 @@ pub enum Autostart {
    Minimized,
 }
 
+/// Where the pointer is and whether its primary button is held.
+///
+/// Coordinates are in the points GPUI lays out in, from whatever origin the
+/// OS reports: a drag only ever uses the difference between two readings, so
+/// the origin never matters and no window has to be resolved.
+#[derive(Clone, Copy, Debug)]
+pub struct Pointer {
+   pub x:            f32,
+   pub y:            f32,
+   pub primary_down: bool,
+}
+
 /// The OS primitives a desktop backend provides. The defaults are what a
 /// target without a backend gets.
 trait DesktopHost {
    fn copy(_text: &str) -> Result<(), Error> {
       Err(Error::Unsupported)
+   }
+
+   /// The pointer now, for dragging an element GPUI gives no move events.
+   /// `None` leaves dragging off rather than guessing a position.
+   fn pointer() -> Option<Pointer> {
+      None
+   }
+
+   /// The primary screen in pixels, for keeping a dragged element reachable.
+   fn screen_size() -> Option<(f32, f32)> {
+      None
+   }
+
+   /// Discord's own window in points, which is what a floating element is
+   /// placed inside. `None` where this OS cannot find it, leaving a caller
+   /// the screen to fall back on.
+   fn window_size() -> Option<(f32, f32)> {
+      None
    }
 
    /// Opens a URL or local path with the system handler. Callers have
@@ -383,6 +413,42 @@ impl Pick {
 #[must_use]
 pub fn pick_path(pick: &Pick) -> Option<PathBuf> {
    Os::pick_path(pick)
+}
+
+/// The pointer now, or `None` where this OS has no reader yet.
+#[must_use]
+pub fn pointer() -> Option<Pointer> {
+   Os::pointer()
+}
+
+
+}
+
+}
+
+///
+   }
+}
+
+
+///
+   }
+}
+
+}
+
+}
+
+/// The primary screen's size, or `None` where this OS has no reader yet.
+#[must_use]
+pub fn screen_size() -> Option<(f32, f32)> {
+   Os::screen_size()
+}
+
+/// Discord's own window in points, or `None` where this OS has no reader yet.
+#[must_use]
+pub fn window_size() -> Option<(f32, f32)> {
+   Os::window_size()
 }
 
 /// Opens the native OS file picker for choosing a `.js` or `.wasm` plugin to
