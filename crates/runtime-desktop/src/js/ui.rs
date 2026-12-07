@@ -1236,6 +1236,7 @@ fn invoke_page_control(owner: u64, section: usize, control: Control) {
    }
          },
       },
+         }
 }
 
 /// A track's own units, which the host knows nothing of: it draws and drags
@@ -1284,6 +1285,10 @@ impl Scale {
       }
    }
 
+   /// Where a thumb dragged to `fraction` is drawn: the value the track
+   /// reports for it, back in fractions.
+   fn snapped(self, fraction: f32) -> f32 {
+      self.to_fraction(self.to_value(fraction))
    }
 }
 
@@ -1455,12 +1460,14 @@ fn page_sections<'js>(
                if let Some(func) = sec.get::<_, Option<Function<'js>>>("onSlide")? {
                   new_controls.push((at, func));
                }
+               let snap: crate::slider::Snap = Arc::new(move |at| scale.snapped(at));
                if kind == "slider" {
                   let value = sec.get::<_, Option<f32>>("value")?.unwrap_or(scale.min);
                   sections.push(ModalSection::Slider {
                      title:    sec_title,
                      readout,
                      value:    scale.to_fraction(value),
+                     snap,
                      on_slide: Arc::new(move |low, _| {
                         let low = scale.to_value(low);
                         invoke_page_control(owner, at, Control::Slide(low, low));
@@ -1474,6 +1481,7 @@ fn page_sections<'js>(
                      readout,
                      low:      scale.to_fraction(low),
                      high:     scale.to_fraction(high),
+                     snap,
                      on_slide: Arc::new(move |low, high| {
                         let (low, high) = (scale.to_value(low), scale.to_value(high));
                         invoke_page_control(owner, at, Control::Slide(low, high));
@@ -3718,7 +3726,31 @@ pub fn on_send<'js>(
    })
 }
 
+#[cfg(test)]
+mod tests {
+   use super::Scale;
 
+   /// Where a drag draws a thumb has to report the value that put it there,
+   /// or the thumb moves without the value under it changing.
+   #[test]
+   fn a_drawn_thumb_reports_the_value_it_was_drawn_from() {
+      let scale = |min: f32, max: f32, step: f32| Scale { min, max, step };
+      for scale in [
+         scale(0.0, 100.0, 1.0),
+         scale(50.0, 200.0, 25.0),
+         scale(-1.0, 1.0, 0.25),
+         scale(0.0, 7.0, 3.0),
+         scale(0.0, 100.0, 0.0),
+      ] {
+         for tick in 0..=40u8 {
+            let fraction = f32::from(tick) / 40.0;
+            let drawn = scale.snapped(fraction);
+            assert!(
+               (scale.to_value(drawn) - scale.to_value(fraction)).abs() < 1.0e-4,
+               "{fraction} drawn at {drawn}, which reports {}",
+               scale.to_value(drawn)
+            );
+         }
       }
    }
 }

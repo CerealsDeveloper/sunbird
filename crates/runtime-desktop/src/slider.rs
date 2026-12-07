@@ -36,6 +36,10 @@ pub enum Thumb {
 /// gets its value twice.
 pub type OnSlide = Arc<dyn Fn(f32, f32) + Send + Sync>;
 
+/// Maps a dragged fraction to the one its reported value draws at: a plugin's
+/// step, not the pointer, decides where a thumb lands. Runs under the drag's
+/// lock, so it stays arithmetic.
+pub type Snap = Arc<dyn Fn(f32) -> f32 + Send + Sync>;
 
 /// A thumb this frame drew, which its press listener names by index.
 #[derive(Clone)]
@@ -46,6 +50,7 @@ pub struct Grab {
    pub range:    bool,
    /// How many pixels the track spans, so pointer travel maps to 0 to 1.
    pub span:     f32,
+   pub snap:     Snap,
    pub low:      f32,
    pub high:     f32,
    pub on_slide: OnSlide,
@@ -161,12 +166,15 @@ pub fn step() -> bool {
       return false;
    };
    let moved = (pointer.x - live.from) / live.grab.span.max(1.0);
+   let value = |start: f32| (live.grab.snap)((start + moved).clamp(0.0, 1.0));
+   let at = match (live.grab.thumb, live.grab.range) {
       (Thumb::Low, false) => (value(live.grab.low), value(live.grab.low)),
       // The ends hold each other apart rather than crossing, since the
       // readout beside them reads low to high.
       (Thumb::Low, true) => (value(live.grab.low).min(live.grab.high), live.grab.high),
       (Thumb::High, _) => (live.grab.low, value(live.grab.high).max(live.grab.low)),
    };
+   live.at = at;
    // A released thumb reports once more even if it did not move on this
    // step, so a plugin that only watches the end of a drag sees where it
    // landed.

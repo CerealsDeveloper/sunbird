@@ -1593,6 +1593,10 @@ declare namespace Phoenix {
 
   /// A track dragged in the section's own units. `onSlide` runs while the thumb moves and
   /// once more when it is released, so a page that draws from its own state stays in step;
+  /// a thumb is drawn on the value `onSlide` was given for it, `step` included, until the
+  /// drag ends and for a moment after it, whatever an `update` in between says, so that
+  /// the plugin's own redraw of the released value lands before the thumb follows the
+  /// spec again. Desktop only, and dragging needs a pointer reader, which Windows has.
   interface PageSlider {
     title?: string;
     /// Drawn at the row's right end, as the plugin's own text: the host never formats a value.
