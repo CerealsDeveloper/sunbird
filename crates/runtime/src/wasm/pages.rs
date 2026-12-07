@@ -400,16 +400,27 @@ pub(crate) fn redraw(node: &Arc<Mutex<NodeData>>) {
    }
 }
 
+/// Where a page's tree is put on screen.
+#[derive(Clone, Copy)]
+pub(crate) enum How<'a> {
+   /// A page of its own.
+   Page,
+   /// That tab's page on the user's profile.
+   Tab(&'a WasmTab, u64),
+   /// A floating panel over Discord's own window. Desktop only.
+   Floating(crate::platform::FloatingPanelLook),
+}
+
 impl Guest {
-   /// Shows `root`'s tree as a page of its own, or with `tab` as that tab's
-   /// page on the user's profile.
+   /// Shows `root`'s tree the way `how` asks.
    pub(crate) fn show_page(
       &mut self,
       title: String,
       root: &Resource<Node>,
-      tab: Option<(&WasmTab, u64)>,
+      how: How<'_>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       self.show(title, root, None, tab)
+
    }
 
    /// Shows `root`'s tree as a dialog, with `footer`'s buttons in its footer.
@@ -448,7 +459,7 @@ impl Guest {
       title: String,
       root: &Resource<Node>,
       dialog: Option<Dialog>,
-      tab: Option<(&WasmTab, u64)>,
+      how: How<'_>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       let tree = self.free_tree(root)?;
@@ -476,9 +487,10 @@ impl Guest {
          lock(footer).page = Some(id);
       }
       lock(&PAGES).insert(id, Page { keys, ..page });
-      let shown = match tab {
-         Some((tab, user)) => platform.show_tab(tab, user, id, &spec),
-         None => platform.open_page(id, &spec),
+      let shown = match how {
+         How::Tab(tab, user) => platform.show_tab(tab, user, id, &spec),
+         How::Page => platform.open_page(id, &spec),
+         How::Floating(look) => platform.open_floating_panel(id, &spec, &look),
       };
       if let Err(refused) = shown {
          let page = lock(&PAGES).remove(&id);

@@ -1823,6 +1823,29 @@ static MOUNTS: Mutex<BTreeMap<u64, Mount>> = Mutex::new(BTreeMap::new());
 
 pub struct Node(pub(crate) Arc<Mutex<NodeData>>);
 
+/// What a `floating-panel` record asks the platform for.
+const fn panel_look(panel: &ui::FloatingPanel) -> crate::platform::FloatingPanelLook {
+   crate::platform::FloatingPanelLook {
+      at:            panel.at,
+      minimized:     panel.minimized,
+      drag_anywhere: panel.drag_anywhere,
+      minimizable:   panel.minimizable,
+      closable:      panel.closable,
+      max_height:    match panel.max_height {
+         ui::PanelHeight::Standard => crate::platform::PanelHeight::Standard,
+         ui::PanelHeight::Fixed(px) => crate::platform::PanelHeight::Fixed(px),
+         ui::PanelHeight::Fit => crate::platform::PanelHeight::Fit,
+      },
+      width:         match panel.width {
+         ui::PanelWidth::Standard => crate::platform::PanelWidth::Standard,
+         ui::PanelWidth::Fixed(px) => crate::platform::PanelWidth::Fixed(px),
+         ui::PanelWidth::Fit => crate::platform::PanelWidth::Fit,
+      },
+      min_width:     panel.min_width,
+      max_width:     panel.max_width,
+   }
+}
+
 /// A mounted button, a held shortcut, an open page or a folder picture, which
 /// comes down when dropped.
 pub enum Mounted {
@@ -2610,7 +2633,30 @@ impl ui::Host for Guest {
       title: String,
       root: Resource<Node>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
-      self.show_page(title, &root, None)
+      self.show_page(title, &root, crate::wasm::pages::How::Page)
+   }
+
+   fn open_floating_panel(
+      &mut self,
+      panel: ui::FloatingPanel,
+      root: Resource<Node>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let look = panel_look(&panel);
+   }
+
+   fn set_floating_panel(
+      &mut self,
+      panel: Resource<Mounted>,
+      options: ui::FloatingPanel,
+   ) -> Result<(), ui::UiError> {
+      let Ok(Mounted::Page(id)) = self.table.get(&panel) else {
+         return Err(ui::UiError::WrongKind);
+      };
+      let (id, look) = (*id, panel_look(&options));
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .set_floating_panel(id, &look)
+         .map_err(refusal)
    }
 
    fn open_dialog(
