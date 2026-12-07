@@ -253,7 +253,10 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
       root.children.pop();
       sections.push(modal::ModalSection::Footer(vec![modal::ModalButton {
          label,
+         // A footer draws Discord's own dialog button, which takes neither an
+         // icon nor a size.
          icon: None,
+         size: None,
          danger: false,
          primary: true,
          on_press: Arc::new(move || {

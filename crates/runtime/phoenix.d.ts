@@ -1584,6 +1584,9 @@ declare namespace Phoenix {
     label: string;
     /// A `res://` drawable URI, or a message action accessibility id to borrow its icon.
     icon?: Icon;
+    /// Which of the two sizes the host reads from Discord's own buttons to draw, `"small"`
+    /// by default. A footer button takes the size Discord's dialog gives it. Desktop only.
+    size?: "small" | "medium";
     danger?: boolean;
     /// Drawn accented, for the one action a section is about. `danger` wins over it.
     /// Desktop only: mobile draws every page button the same.

@@ -99,6 +99,7 @@ fn page_button(
    ModalButton {
       label: label.to_owned(),
       icon: None,
+      size: None,
       danger: false,
       primary,
       on_press: Arc::new(on_press),
@@ -207,6 +208,7 @@ fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
       actions.push(ModalButton {
          label:    "Remove".to_owned(),
          icon:     None,
+         size:     None,
          danger:   true,
          primary:  false,
          on_press: Arc::new(move || {
