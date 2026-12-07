@@ -91,6 +91,8 @@ use crate::{
       ModalSection,
       PageModalSpec,
       Prompt,
+      SectionAlign,
+      SectionFrame,
    },
    notices::{
       self,
@@ -1151,19 +1153,178 @@ fn invoke_page_button(button_id: u64, text: Option<String>) {
    });
 }
 
-fn open_page<'js>(
+/// What a section reported, by the place it sits in its page.
+enum Control {
+   /// A slider or range drag. A plain slider's handler takes the one value
+   /// twice, so it can ignore the second argument.
+   Slide(f32, f32),
+   Toggled(bool),
+   Typed(String),
+}
+
+/// Runs the handler of the section at `owner` and `section`.
+fn invoke_page_control(owner: u64, section: usize, control: Control) {
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| {
+      let Some((plugin, handler)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let map = registry.page_controls.borrow();
+         let (plugin, func) = map.get(&(owner, section))?;
+         Some((plugin.clone(), func.clone()))
+      }) else {
+         return;
+      };
+      let called = match control {
+         Control::Slide(low, high) => handler.call::<_, Value<'_>>((low, high)),
+         Control::Toggled(on) => handler.call::<_, Value<'_>>((on,)),
+         Control::Typed(text) => handler.call::<_, Value<'_>>((text,)),
+      };
+      if let Err(err) = called.catch(&ctx) {
+         log::error!("[{plugin}] page section handler: {err}");
+      }
+   });
+}
+
+   ctx: &Ctx<'js>,
+   owner: u64,
+   plugin: &str,
+) {
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return;
+   };
+   held.retain(|(pid, _), _| *pid != owner);
+      held.insert((owner, at), (plugin.to_owned(), func));
+   }
+}
+
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| {
+      let Some((plugin, handler)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         Some((plugin.clone(), func.clone()))
+      }) else {
+         return;
+      };
+      }
+   });
+}
+
    ctx: &Ctx<'js>,
    plugin: &str,
    options: &Object<'js>,
-) -> rquickjs::Result<Object<'js>> {
-   let page_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
-   let title = options
-      .get::<_, Option<String>>("title")?
-      .unwrap_or_else(|| "Sunbird".to_owned());
+   owner: u64,
+   };
+}
+
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   owner: u64,
+      };
+               } else {
+      };
+   }
+   }
+}
+
+/// A track's own units, which the host knows nothing of: it draws and drags
+/// in fractions from 0 to 1.
+#[derive(Clone, Copy)]
+struct Scale {
+   min:  f32,
+   max:  f32,
+   /// Zero leaves a value unsnapped.
+   step: f32,
+}
+
+impl Scale {
+   fn read(sec: &Object<'_>) -> rquickjs::Result<Self> {
+      // Whatever the plugin wrote: an infinity or a NaN reaching the bounds
+      // of `clamp` panics, and the panic would land on the page worker and
+      // take every later press with it.
+      let finite = |value: f32, instead: f32| if value.is_finite() { value } else { instead };
+      Ok(Self {
+         min:  finite(sec.get::<_, Option<f32>>("min")?.unwrap_or(0.0), 0.0),
+         max:  finite(sec.get::<_, Option<f32>>("max")?.unwrap_or(100.0), 100.0),
+         step: finite(sec.get::<_, Option<f32>>("step")?.unwrap_or(0.0), 0.0).max(0.0),
+      })
+   }
+
+   /// What the track spans, never zero: bounds a float cannot tell apart
+   /// would divide by zero however far apart they were written.
+   fn span(self) -> f32 {
+      let span = self.max - self.min;
+      if span == 0.0 { 1.0 } else { span }
+   }
+
+   fn to_fraction(self, value: f32) -> f32 {
+      ((value - self.min) / self.span()).clamp(0.0, 1.0)
+   }
+
+   fn to_value(self, fraction: f32) -> f32 {
+      let value = fraction.clamp(0.0, 1.0).mul_add(self.span(), self.min);
+      if self.step > 0.0 {
+         let steps = ((value - self.min) / self.step).round();
+         steps
+            .mul_add(self.step, self.min)
+            .clamp(self.min.min(self.max), self.max.max(self.min))
+      } else {
+         value
+      }
+   }
+
+   }
+}
+
+/// Registers the callbacks a fresh set of sections carries, dropping the set
+/// `owner` had before so a page that redraws does not pile up handlers. A
+/// section's own handler keeps its key across a redraw, which is what lets a
+/// drag or a keystroke keep reporting through the redraws it causes.
+fn register_sections<'js>(
+   ctx: &Ctx<'js>,
+   owner: u64,
+   plugin: &str,
+   buttons: Vec<(u64, Function<'js>)>,
+   controls: Vec<(usize, Function<'js>)>,
+) {
+   let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
+      return;
+   };
+   let mut map = registry.page_buttons.borrow_mut();
+   map.retain(|_, (pid, ..)| *pid != owner);
+   for (btn_id, func) in buttons {
+      map.insert(btn_id, (owner, plugin.to_owned(), func));
+   }
+   drop(map);
+   let mut held = registry.page_controls.borrow_mut();
+   held.retain(|(pid, _), _| *pid != owner);
+   for (at, func) in controls {
+      held.insert((owner, at), (plugin.to_owned(), func));
+   }
+}
+
+/// Parses the `sections` of a page or a floating panel, collecting the
+/// handlers everything in it carries so the caller can register them: a
+/// button's by its own id, everything else's by its place in the page.
+#[expect(clippy::too_many_lines, reason = "one arm per section kind")]
+fn page_sections<'js>(
+   ctx: &Ctx<'js>,
+   // Whose page it is, which says what it may draw an icon from.
+   plugin: &str,
+   options: &Object<'js>,
+   // The page or floating panel the sections belong to, which keys the
+   // handlers of the sections in it.
+   owner: u64,
+   new_buttons: &mut Vec<(u64, Function<'js>)>,
+   new_controls: &mut Vec<(usize, Function<'js>)>,
+   // Where each section sits and how wide it may grow, filled in step with
+   // the sections so the renderer can read it by index.
+   new_frames: &mut Vec<SectionFrame>,
+) -> rquickjs::Result<Vec<ModalSection>> {
    let sections_js = options.get::<_, Option<Array<'js>>>("sections")?;
 
    let mut sections = Vec::new();
-   let mut new_buttons = Vec::new();
    if let Some(arr) = sections_js {
       for entry in arr.iter::<Object<'js>>() {
          let Ok(sec) = entry else {
@@ -1171,6 +1332,16 @@ fn open_page<'js>(
          };
          let kind = sec.get::<_, Option<String>>("type")?.unwrap_or_default();
          let sec_title = sec.get::<_, Option<String>>("title")?;
+         let frame = SectionFrame {
+            align:     match sec.get::<_, Option<String>>("align")?.as_deref() {
+               Some("left") => SectionAlign::Left,
+               Some("center") => SectionAlign::Center,
+               Some("right") => SectionAlign::Right,
+               Some("spread") => SectionAlign::Spread,
+               _ => SectionAlign::Stretch,
+            },
+            max_width: sec.get::<_, Option<f32>>("maxWidth")?,
+         };
          match kind.as_str() {
             "buttons" => {
                let mut buttons = Vec::new();
@@ -1183,6 +1354,9 @@ fn open_page<'js>(
                         continue;
                      };
                      let danger = btn.get::<_, Option<bool>>("danger")?.unwrap_or(false);
+                     let primary = btn.get::<_, Option<bool>>("primary")?.unwrap_or(false);
+                     let icon = checked_icon(ctx, plugin, btn.get::<_, Option<String>>("icon")?)?
+                        .map(IconSpec::Mana);
                      let on_press = btn.get::<_, Option<Function<'js>>>("onPress")?;
                      let btn_id = NEXT_BTN.fetch_add(1, Ordering::Relaxed);
                      if let Some(func) = on_press {
@@ -1190,8 +1364,9 @@ fn open_page<'js>(
                      }
                      buttons.push(ModalButton {
                         label,
+                        icon,
                         danger,
-                        primary: false,
+                        primary,
                         on_press: Arc::new(move || invoke_page_button(btn_id, None)),
                      });
                   }
@@ -1219,19 +1394,199 @@ fn open_page<'js>(
                   text,
                });
             },
+            "notice" => {
+               sections.push(ModalSection::Notice {
+                  title:  sec_title.unwrap_or_default(),
+                  text:   sec.get::<_, Option<String>>("text")?.unwrap_or_default(),
+                  danger: sec.get::<_, Option<bool>>("danger")?.unwrap_or(false),
+               });
+            },
+            "switch" => {
+               let at = sections.len();
+               if let Some(func) = sec.get::<_, Option<Function<'js>>>("onToggle")? {
+                  new_controls.push((at, func));
+               }
+               sections.push(ModalSection::Switch {
+                  id:          format!("sunbird-page-{owner}-{at}"),
+                  label:       sec_title.unwrap_or_default(),
+                  description: sec.get::<_, Option<String>>("description")?,
+                  checked:     sec.get::<_, Option<bool>>("value")?.unwrap_or(false),
+                  on_toggle:   Arc::new(move |on| {
+                     invoke_page_control(owner, at, Control::Toggled(on));
+                  }),
+               });
+            },
+            "field" => {
+               let at = sections.len();
+               if let Some(func) = sec.get::<_, Option<Function<'js>>>("onInput")? {
+                  new_controls.push((at, func));
+               }
+               sections.push(ModalSection::Field {
+                  id:          format!("sunbird-page-{owner}-{at}"),
+                  label:       sec_title.unwrap_or_default(),
+                  description: sec.get::<_, Option<String>>("description")?,
+                  initial:     sec.get::<_, Option<String>>("value")?.unwrap_or_default(),
+                  multiline:   sec.get::<_, Option<bool>>("multiline")?.unwrap_or(false),
+                  on_change:   Arc::new(move |text| {
+                     invoke_page_control(owner, at, Control::Typed(text));
+                  }),
+               });
+            },
+               let at = sections.len();
+                  new_controls.push((at, func));
+               }
+                  description: sec.get::<_, Option<String>>("description")?,
+               });
+            },
+            "slider" | "range" => {
+               let scale = Scale::read(&sec)?;
+               let readout = sec.get::<_, Option<String>>("readout")?;
+               let at = sections.len();
+               if let Some(func) = sec.get::<_, Option<Function<'js>>>("onSlide")? {
+                  new_controls.push((at, func));
+               }
+               if kind == "slider" {
+                  let value = sec.get::<_, Option<f32>>("value")?.unwrap_or(scale.min);
+                  sections.push(ModalSection::Slider {
+                     title:    sec_title,
+                     readout,
+                     value:    scale.to_fraction(value),
+                     on_slide: Arc::new(move |low, _| {
+                        let low = scale.to_value(low);
+                        invoke_page_control(owner, at, Control::Slide(low, low));
+                     }),
+                  });
+               } else {
+                  let low = sec.get::<_, Option<f32>>("low")?.unwrap_or(scale.min);
+                  let high = sec.get::<_, Option<f32>>("high")?.unwrap_or(scale.max);
+                  sections.push(ModalSection::Range {
+                     title:    sec_title,
+                     readout,
+                     low:      scale.to_fraction(low),
+                     high:     scale.to_fraction(high),
+                     on_slide: Arc::new(move |low, high| {
+                        let (low, high) = (scale.to_value(low), scale.to_value(high));
+                        invoke_page_control(owner, at, Control::Slide(low, high));
+                     }),
+                  });
+               }
+            },
             _ => {},
          }
+         // A kind nothing matched added no section, and then nothing of its
+         // frame is kept either.
+         new_frames.resize(sections.len(), frame);
       }
    }
 
+   Ok(sections)
+}
+
+      }
+   };
+   };
+}
+
+
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Object<'js>> {
+   let title = options
+      .get::<_, Option<String>>("title")?
+      .unwrap_or_else(|| "Sunbird".to_owned());
+   };
+   };
+   let mut new_buttons = Vec::new();
+   let mut new_controls = Vec::new();
+   let mut frames = Vec::new();
+   let sections = page_sections(
+      ctx,
+      plugin,
+      options,
+      &mut new_buttons,
+      &mut new_controls,
+      &mut frames,
+   )?;
    if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
-      let mut map = registry.page_buttons.borrow_mut();
-      for (btn_id, func) in new_buttons {
-         map.insert(btn_id, (page_id, plugin.to_owned(), func));
-      }
    }
+      plugin,
+}
 
-   let modal_id = modal::open_page(PageModalSpec { title, sections });
+   ctx: &Ctx<'js>,
+   plugin: &str,
+) -> rquickjs::Result<Object<'js>> {
+   )?;
+   )?;
+   )?;
+   )?;
+   )?;
+}
+
+}
+
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| {
+         return;
+      };
+         return;
+      };
+      }
+   });
+}
+
+}
+
+}
+
+#[derive(Clone, Copy)]
+}
+
+   let Some(engine) = phoenix_runtime::engine() else {
+      return;
+   };
+   engine.with(|ctx| {
+      let Some((plugin, handler)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         };
+      }) else {
+         return;
+      };
+      };
+      if let Err(err) = called.catch(&ctx) {
+      }
+   });
+}
+
+fn open_page<'js>(
+   ctx: &Ctx<'js>,
+   plugin: &str,
+   options: &Object<'js>,
+) -> rquickjs::Result<Object<'js>> {
+   let page_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
+   let title = options
+      .get::<_, Option<String>>("title")?
+      .unwrap_or_else(|| "Sunbird".to_owned());
+   let mut new_buttons = Vec::new();
+   let mut new_controls = Vec::new();
+   let mut frames = Vec::new();
+   let sections = page_sections(
+      ctx,
+      plugin,
+      options,
+      page_id,
+      &mut new_buttons,
+      &mut new_controls,
+      &mut frames,
+   )?;
+   register_sections(ctx, page_id, plugin, new_buttons, new_controls);
+
+   let modal_id = modal::open_page(PageModalSpec {
+      title,
+      sections,
+      frames,
+   });
    let obj = Object::new(ctx.clone())?;
    obj.set(
       "close",
@@ -1242,6 +1597,10 @@ fn open_page<'js>(
                .page_buttons
                .borrow_mut()
                .retain(|_, (pid, ..)| *pid != page_id);
+            registry
+               .page_controls
+               .borrow_mut()
+               .retain(|(pid, _), _| *pid != page_id);
          }
       })?,
    )?;
@@ -1395,6 +1754,7 @@ fn present_tab<'js>(
    let spec = PageModalSpec {
       title: tab.title.clone(),
       sections,
+      frames: Vec::new(),
    };
 
    let previous = tab.shown.borrow().clone();
@@ -1433,6 +1793,7 @@ fn page_button<'js>(
    buttons.push((btn_id, func));
    ModalButton {
       label,
+      icon: None,
       danger,
       primary: false,
       on_press: Arc::new(move || invoke_page_button(btn_id, None)),
@@ -1556,6 +1917,7 @@ fn profile_sections<'js>(
                title:   None,
                buttons: vec![ModalButton {
                   label,
+                  icon: None,
                   danger: false,
                   primary: false,
                   on_press: Arc::new(move || {
@@ -2680,6 +3042,8 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   )?;
+
    let tab_owner = plugin.to_owned();
    ui.set(
       "addProfileTab",
@@ -3134,4 +3498,9 @@ pub fn on_send<'js>(
             .retain(|(existing, ..)| *existing != id);
       }
    })
+}
+
+
+      }
+   }
 }

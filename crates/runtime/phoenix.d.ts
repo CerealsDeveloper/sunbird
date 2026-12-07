@@ -1585,16 +1585,94 @@ declare namespace Phoenix {
     /// A `res://` drawable URI, or a message action accessibility id to borrow its icon.
     icon?: Icon;
     danger?: boolean;
+    /// Drawn accented, for the one action a section is about. `danger` wins over it.
+    /// Desktop only: mobile draws every page button the same.
+    primary?: boolean;
     onPress(): void;
   }
 
-  type PageSection =
-    | { type: "code"; title?: string; text: string; monospace?: boolean; highlight?: boolean }
+  /// A track dragged in the section's own units. `onSlide` runs while the thumb moves and
+  /// once more when it is released, so a page that draws from its own state stays in step;
+  interface PageSlider {
+    title?: string;
+    /// Drawn at the row's right end, as the plugin's own text: the host never formats a value.
+    readout?: string;
+    /// Defaults to 0 and 100.
+    min?: number;
+    max?: number;
+    /// Snaps to multiples of this above `min`. Unsnapped when absent.
+    step?: number;
+  }
+
+  /// Where a section sits across the width of its page or panel, and how wide it may
+  /// grow. Every section kind takes these, and the host caps nothing on its own.
+  /// Desktop only: mobile lays every section across the width it is given.
+  interface PageSectionLayout {
+    /// `"left"`, `"center"` and `"right"` place a section that no longer fills the width,
+    /// which is what `maxWidth` is for. `"spread"` puts the first button of a `buttons`
+    /// row against the left edge and the last against the right, and does nothing to any
+    /// other kind. The default stretches a section across the whole width.
+    align?: "left" | "center" | "right" | "spread";
+    /// How many pixels wide this one section may grow to. Uncapped by default, which in a
+    /// `width: "fit"` panel is what lets one long row widen the whole card.
+    maxWidth?: number;
+  }
+
+  type PageSection = PageSectionLayout &
+    ({ type: "code"; title?: string; text: string; monospace?: boolean; highlight?: boolean }
     | { type: "text"; title?: string; text: string }
-    | { type: "buttons"; title?: string; buttons: PageButton[] };
+    | { type: "buttons"; title?: string; buttons: PageButton[] }
+    /// A boxed note, `danger` in red. Desktop only, like `switch` and `field`: mobile
+    /// draws `code`, `text` and `buttons`, and leaves out a kind it does not know.
+    | { type: "notice"; title: string; text: string; danger?: boolean }
+    /// A switch row. The page draws from its spec, so `onToggle` sets `value` and redraws.
+    /// Desktop only.
+    | {
+        type: "switch";
+        title: string;
+        description?: string;
+        value: boolean;
+        onToggle(on: boolean): void;
+      }
+    /// A text box the host owns: `value` fills it when it first appears, and `onInput` runs
+    /// on every change. Leave `value` alone while it is being typed in. Desktop only. In a
+    /// floating panel it keeps the keyboard until a press lands on Discord itself, because a
+    /// panel stops a press from reaching what is under it and that press is what clears
+    | {
+        type: "field";
+        title: string;
+        description?: string;
+        value?: string;
+        multiline?: boolean;
+        onInput(text: string): void;
+      }
+    | {
+        title: string;
+        description?: string;
+        value?: string;
+      }
+    | (PageSlider & { type: "slider"; value: number; onSlide(value: number): void })
+    | (PageSlider & {
+        type: "range";
+        low: number;
+        high: number;
+        /// `low` never passes `high`, so the pair stays in order.
+        onSlide(low: number, high: number): void;
+      }));
 
   interface PageHandle {
     close(): void;
+  }
+
+  }
+
+    | {
+      }
+    | {
+      }
+    | {
+
+    maxWidth?: number;
   }
 
   interface NotifyOptions {

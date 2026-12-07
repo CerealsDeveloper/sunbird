@@ -85,6 +85,7 @@ mod server_tooltip;
 mod settings;
 mod shortcuts;
 mod sidebar;
+mod slider;
 mod sound_volume;
 mod spotify;
 mod staff;
@@ -253,6 +254,8 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
    modal::PageModalSpec {
       title: page.title.clone(),
       sections,
+      // A wasm page lays itself out in its own node tree.
+      frames:   Vec::new(),
    }
 }
 

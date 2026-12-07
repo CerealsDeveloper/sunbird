@@ -98,6 +98,7 @@ fn page_button(
 ) -> ModalButton {
    ModalButton {
       label: label.to_owned(),
+      icon: None,
       danger: false,
       primary,
       on_press: Arc::new(on_press),
@@ -126,6 +127,7 @@ fn page(name: &str) -> Option<PageModalSpec> {
       return Some(PageModalSpec {
          title: plugin.name,
          sections,
+         frames: Vec::new(),
       });
    }
    if plugin.state.is_on() {
@@ -141,6 +143,7 @@ fn page(name: &str) -> Option<PageModalSpec> {
    Some(PageModalSpec {
       title: plugin.name,
       sections,
+      frames: Vec::new(),
    })
 }
 
@@ -203,6 +206,7 @@ fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
       let owned = plugin.name.clone();
       actions.push(ModalButton {
          label:    "Remove".to_owned(),
+         icon:     None,
          danger:   true,
          primary:  false,
          on_press: Arc::new(move || {
