@@ -239,6 +239,7 @@ pub enum ModalSection {
       /// Drawn at the row's right end, like a percentage.
       readout:  Option<String>,
       value:    f32,
+      snap:     crate::slider::Snap,
       on_slide: crate::slider::OnSlide,
    },
    /// Two thumbs on one track under one readout, the low end kept under the
@@ -248,6 +249,7 @@ pub enum ModalSection {
       readout:  Option<String>,
       low:      f32,
       high:     f32,
+      snap:     crate::slider::Snap,
       on_slide: crate::slider::OnSlide,
    },
    /// A wasm plugin's node tree, drawn as built, reporting to `on_event`.
@@ -3533,6 +3535,7 @@ fn build_page_body(
             title,
             readout,
             value,
+            snap,
             on_slide,
          } => {
             let row = slider_row(&SliderRow {
@@ -3542,6 +3545,7 @@ fn build_page_body(
                readout: readout.as_deref(),
                low: *value,
                high: *value,
+               snap,
                range: false,
                width: width.within(frame.max_width),
                on_slide,
@@ -3553,6 +3557,7 @@ fn build_page_body(
             readout,
             low,
             high,
+            snap,
             on_slide,
          } => {
             let row = slider_row(&SliderRow {
@@ -3562,6 +3567,7 @@ fn build_page_body(
                readout: readout.as_deref(),
                low: *low,
                high: *high,
+               snap,
                range: true,
                width: width.within(frame.max_width),
                on_slide,
@@ -4398,6 +4404,7 @@ struct SliderRow<'a> {
    readout:  Option<&'a str>,
    low:      f32,
    high:     f32,
+   snap:     &'a crate::slider::Snap,
    range:    bool,
    width:    BodyWidth,
    on_slide: &'a crate::slider::OnSlide,
@@ -4526,6 +4533,7 @@ fn thumb(
       thumb:    which,
       range:    row.range,
       span:     row.width.px().max(1.0),
+      snap:     Arc::clone(row.snap),
       low:      row.low,
       high:     row.high,
       on_slide: Arc::clone(row.on_slide),
