@@ -79,6 +79,7 @@ use crate::{
    icons,
    js::{
       Desktop,
+      PanelHandlers,
       commands::{
          self,
          Outcome,
@@ -1205,10 +1206,19 @@ fn invoke_page_control(owner: u64, section: usize, control: Control) {
    plugin: &str,
    owner: u64,
       };
+            }
+         },
+            }
+            }
+         },
                } else {
+            }
+         },
       };
    }
    }
+         },
+      },
 }
 
 /// A track's own units, which the host knows nothing of: it draws and drags
@@ -1465,20 +1475,96 @@ fn page_sections<'js>(
    Ok(sections)
 }
 
+/// Reads the options a panel's chrome is made of, leaving out what the
+/// object does not name as `was` had it.
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "sizes in pixels, which GPUI takes as f32"
+)]
+fn panel_chrome(
+   options: &Object<'_>,
+   was: crate::floating_panels::Chrome,
+) -> rquickjs::Result<crate::floating_panels::Chrome> {
+   let drag = options.get::<_, Option<String>>("drag")?;
+   // The one string either size takes, so a typo is read as the number it
+   // is not and leaves the panel as it was.
+   let fits = |value: &Value<'_>| -> rquickjs::Result<bool> {
+      match value.as_string() {
+         Some(text) => Ok(text.to_string()? == "fit"),
+         None => Ok(false),
       }
    };
+   let width = match options.get::<_, Option<Value<'_>>>("width")? {
+      // "fit" is as wide as its widest row, a number is that many pixels.
+      Some(width) if fits(&width)? => Some(crate::floating_panels::Width::Fit),
+      Some(width) => width
+         .as_number()
+         .map(|px| crate::floating_panels::Width::Fixed(px as f32)),
+      None => None,
    };
+   Ok(crate::floating_panels::Chrome {
+      drag_anywhere: drag.map_or(was.drag_anywhere, |drag| drag == "panel"),
+      minimizable:   options
+         .get::<_, Option<bool>>("minimizable")?
+         .unwrap_or(was.minimizable),
+      closable:      options
+         .get::<_, Option<bool>>("closable")?
+         .unwrap_or(was.closable),
+      max_height:    match options.get::<_, Option<Value<'_>>>("maxHeight")? {
+         // "fit" is as tall as its sections, a number is that many pixels.
+         Some(height) if fits(&height)? => crate::floating_panels::Height::Fit,
+         Some(height) => height.as_number().map_or(was.max_height, |px| {
+            crate::floating_panels::Height::Fixed(px as f32)
+         }),
+         None => was.max_height,
+      },
+      width:         width.unwrap_or(was.width),
+      min_width:     options.get::<_, Option<f32>>("minWidth")?.or(was.min_width),
+      max_width:     options.get::<_, Option<f32>>("maxWidth")?.or(was.max_width),
+   })
 }
 
+/// What a panel opens with before its options are read.
+const PANEL_DEFAULTS: crate::floating_panels::Chrome = crate::floating_panels::Chrome {
+   drag_anywhere: false,
+   minimizable:   true,
+   closable:      true,
+   max_height:    crate::floating_panels::Height::Default,
+   width:         crate::floating_panels::Width::Default,
+   min_width:     None,
+   max_width:     None,
+};
 
+/// `phoenix.ui.showFloatingPanel`: a floating panel over Discord's window, drawn from
+/// the same sections as `openPage` and dragged by its header.
+fn open_floating_panel<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    options: &Object<'js>,
 ) -> rquickjs::Result<Object<'js>> {
+   // One counter with the pages, so a panel and a page of the same plugin
+   // never answer to the same id.
+   let panel_id = NEXT_PAGE.fetch_add(1, Ordering::Relaxed);
    let title = options
       .get::<_, Option<String>>("title")?
       .unwrap_or_else(|| "Sunbird".to_owned());
+   let at = (
+      options.get::<_, Option<f32>>("x")?.unwrap_or(24.0),
+      options.get::<_, Option<f32>>("y")?.unwrap_or(80.0),
+   );
+   let minimized = options.get::<_, Option<bool>>("minimized")?.unwrap_or(false);
+   let look = crate::floating_panels::Look {
+      at,
+      minimized,
+      chrome: panel_chrome(options, PANEL_DEFAULTS)?,
+      // A JS panel's `onClose` is kept with its other handlers instead.
+      on_close: None,
    };
+   let handlers = PanelHandlers {
+      plugin:      plugin.to_owned(),
+      on_close:    options.get::<_, Option<Function<'js>>>("onClose")?,
+      on_move:     options.get::<_, Option<Function<'js>>>("onMove")?,
+      on_minimize: options.get::<_, Option<Function<'js>>>("onMinimize")?,
    };
    let mut new_buttons = Vec::new();
    let mut new_controls = Vec::new();
@@ -1487,57 +1573,183 @@ fn page_sections<'js>(
       ctx,
       plugin,
       options,
+      panel_id,
       &mut new_buttons,
       &mut new_controls,
       &mut frames,
    )?;
+   register_sections(ctx, panel_id, plugin, new_buttons, new_controls);
    if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
+      registry
+         .floating_panels
+         .borrow_mut()
+         .insert(panel_id, handlers);
    }
+   crate::floating_panels::open(
+      panel_id,
       plugin,
+      PageModalSpec {
+         title: title.clone(),
+         sections,
+         frames,
+      },
+      look,
+   );
+   panel_handle(ctx, panel_id, plugin, title)
 }
 
+/// The `FloatingPanelHandle` a plugin holds: everything it can do to the
+/// panel it just opened.
+fn panel_handle<'js>(
    ctx: &Ctx<'js>,
+   panel_id: u64,
    plugin: &str,
+   title: String,
 ) -> rquickjs::Result<Object<'js>> {
+   let obj = Object::new(ctx.clone())?;
+   obj.set("id", panel_id)?;
+   let owner = plugin.to_owned();
+   let kept = title;
+   obj.set(
+      "update",
+      Function::new(
+         ctx.clone(),
+         move |ctx: Ctx<'js>, options: Object<'js>| -> rquickjs::Result<bool> {
+            let title = options
+               .get::<_, Option<String>>("title")?
+               .unwrap_or_else(|| kept.clone());
+            let mut new_buttons = Vec::new();
+            let mut new_controls = Vec::new();
+            let mut frames = Vec::new();
+            let sections = page_sections(
+               &ctx,
+               &owner,
+               &options,
+               panel_id,
+               &mut new_buttons,
+               &mut new_controls,
+               &mut frames,
+            )?;
+            register_sections(&ctx, panel_id, &owner, new_buttons, new_controls);
+            if let Some(was) = crate::floating_panels::chrome(panel_id) {
+               crate::floating_panels::set_chrome(panel_id, panel_chrome(&options, was)?);
+            }
+            Ok(crate::floating_panels::update(panel_id, PageModalSpec {
+               title,
+               sections,
+               frames,
+            }))
+         },
+      )?,
    )?;
+   obj.set(
+      Function::new(
+         ctx.clone(),
+         },
+      )?,
    )?;
+   obj.set(
+      "move",
+      Function::new(ctx.clone(), move |x: f32, y: f32| {
+         crate::floating_panels::move_to(panel_id, (x, y))
+      })?,
    )?;
+   obj.set(
+      "minimize",
+      Function::new(ctx.clone(), move |on: bool| {
+         crate::floating_panels::set_minimized(panel_id, on)
+      })?,
    )?;
+   obj.set(
+      "close",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+         let closed = crate::floating_panels::close(panel_id);
+         forget_floating_panel(&ctx, panel_id);
+         closed
+      })?,
    )?;
+   Ok(obj)
 }
 
+/// Drops a panel's button callbacks and its handlers, whoever closed it.
+fn forget_floating_panel<'js>(ctx: &Ctx<'js>, panel_id: u64) -> Option<PanelHandlers<'js>> {
+   let registry = ctx.userdata::<Desktop<'js>>()?;
+   registry
+      .page_buttons
+      .borrow_mut()
+      .retain(|_, (pid, ..)| *pid != panel_id);
+   registry
+      .page_controls
+      .borrow_mut()
+      .retain(|(pid, _), _| *pid != panel_id);
+   registry
+      .borrow_mut()
+      .retain(|(pid, _), _| *pid != panel_id);
+   // The borrow of the userdata ends with this function, so a callback is
+   // taken out rather than called under it.
+   registry.floating_panels.borrow_mut().remove(&panel_id)
 }
 
+/// Runs a panel's `onClose` after the close cross was pressed.
+pub fn closed_floating_panel(panel_id: u64) {
    let Some(engine) = phoenix_runtime::engine() else {
       return;
    };
    engine.with(|ctx| {
+      let Some(handlers) = forget_floating_panel(&ctx, panel_id) else {
          return;
       };
+      let Some(on_close) = handlers.on_close else {
          return;
       };
+      if let Err(err) = on_close.call::<_, Value<'_>>(()).catch(&ctx) {
+         log::error!("[{}] showFloatingPanel onClose: {err}", handlers.plugin);
       }
    });
 }
 
+/// Runs a panel's `onMove` once a drag of it ends, so a plugin can remember
+/// where its panel was left.
+pub fn moved_floating_panel(panel_id: u64, x: f32, y: f32) {
+   call_panel_handler(panel_id, PanelReport::Moved(x, y));
 }
 
+/// Runs a panel's `onMinimize` after its own control collapsed or reopened
+/// it. A plugin that collapses one itself already knows.
+pub fn minimized_floating_panel(panel_id: u64, minimized: bool) {
+   call_panel_handler(panel_id, PanelReport::Minimized(minimized));
 }
 
+/// What a panel's own controls did to it.
 #[derive(Clone, Copy)]
+enum PanelReport {
+   Moved(f32, f32),
+   Minimized(bool),
 }
 
+/// Runs the handler a report belongs to, which stays registered either way.
+fn call_panel_handler(panel_id: u64, report: PanelReport) {
    let Some(engine) = phoenix_runtime::engine() else {
       return;
    };
    engine.with(|ctx| {
       let Some((plugin, handler)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let map = registry.floating_panels.borrow();
+         let found = map.get(&panel_id)?;
+         let handler = match report {
+            PanelReport::Moved(..) => found.on_move.clone(),
+            PanelReport::Minimized(_) => found.on_minimize.clone(),
          };
+         Some((found.plugin.clone(), handler?))
       }) else {
          return;
       };
+      let (which, called) = match report {
+         PanelReport::Moved(x, y) => ("onMove", handler.call::<_, Value<'_>>((x, y))),
+         PanelReport::Minimized(on) => ("onMinimize", handler.call::<_, Value<'_>>((on,))),
       };
       if let Err(err) = called.catch(&ctx) {
+         log::error!("[{plugin}] showFloatingPanel {which}: {err}");
       }
    });
 }
@@ -3025,6 +3237,12 @@ pub fn desktop_ui_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<
       })?,
    )?;
 
+   let panel_owner = plugin.to_owned();
+   ui.set(
+      "showFloatingPanel",
+      Function::new(ctx.clone(), move |ctx: Ctx<'js>, options: Object<'js>| {
+         open_floating_panel(&ctx, &panel_owner, &options)
+      })?,
    )?;
 
    let tab_owner = plugin.to_owned();

@@ -957,6 +957,12 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static NEXT_PAGE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Takes a page drawn outside a modal out of [`NEXT_PAGE_ID`]'s range. Both
+/// count from 1, and the two numbers key the same drag, text box and code
+/// box state, so panel 2 would otherwise share it with the second modal
+/// page opened this run.
+pub const fn page_outside_modal(id: u64) -> u64 {
+   id | 1 << 63
 }
 static ACTIVE_MODAL: LazyLock<Mutex<ModalState>> = LazyLock::new(|| Mutex::new(ModalState::empty()));
 
@@ -1502,7 +1508,9 @@ unsafe fn modal_press(
    _app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
-      if phase != PHASE_BUBBLE || !hovered(hitbox, window) || active_modal().active.is_none() {
+      if phase != PHASE_BUBBLE
+         || !hovered(hitbox, window)
+         || (active_modal().active.is_none() && !crate::floating_panels::any())
       {
          return;
       }
@@ -1679,7 +1687,9 @@ unsafe extern "C" fn modal_button_callback(
       return;
    }
    let _ = std::panic::catch_unwind(|| {
-      if active_modal().active.is_none() {
+      // A floating panel draws the same buttons with no modal open, so its
+      // presses would be dropped by a modal-only guard.
+      if active_modal().active.is_none() && !crate::floating_panels::any() {
          return;
       }
       // SAFETY: `self_ptr` points to `RcInner.action_id`.
@@ -2864,7 +2874,13 @@ unsafe extern "C" fn overlay_render_detour(
       if sliding {
          schedule_next_frame(window, app);
       }
+      if !sret.is_null() {
+         let _ = std::panic::catch_unwind(|| {
+            // SAFETY: Discord's live window and app during the workspace render.
+            if let Some(panels) = unsafe { crate::floating_panels::build(window, app) } {
+               push_overlay(sret, panels);
             }
+         });
       }
       // Banners go here even while Settings is open and draws its own copy over
       // itself: this one lies right under it, and is already there the moment
@@ -3431,10 +3447,31 @@ fn numbered_code_box(
    Some(box_div)
 }
 
+/// [`build_page_body`] for a caller outside a modal, such as a floating
+/// panel. `page` numbers the thumbs, fields and code boxes it draws, and is
+/// counted elsewhere than a modal's instance id, so [`page_outside_modal`]
+/// keeps the two apart.
+///
+/// # Safety
+///
+/// Called during a GPUI render with its live `window` and `app` pointers.
+pub unsafe fn draw_page_body(
+   spec: &PageModalSpec,
+   page: u64,
    width: BodyWidth,
+   window: *mut c_void,
+   app: *mut c_void,
 ) -> Option<RawDiv> {
+   build_page_body(MODAL_SYM.get()?, spec, page, width, window, app)
 }
 
+///
+/// # Safety
+///
+/// Called during a GPUI render with its live `window` and `app` pointers.
+   page: u64,
+   window: *mut c_void,
+   app: *mut c_void,
 ) -> Option<RawDiv> {
    }
 }
@@ -4540,8 +4577,16 @@ unsafe fn thumb_press(
    });
 }
 
+/// Caps `div` at `max_px` tall and lets it scroll. `id` is GPUI's element
+/// id, which is what keeps a scroll position across frames.
+pub fn scrollable(mut div: RawDiv, id: &str, max_px: f32) -> RawDiv {
    gpui::style_div(&mut div, |s| {
+      s.length(s.at.max_size[1], gpui_px(max_px));
+      s.set(s.at.overflow_y, OVERFLOW_SCROLL);
    });
+   match MODAL_SYM.get() {
+      Some(msym) => div_with_id(msym, div, id),
+      None => div,
    }
 }
 
