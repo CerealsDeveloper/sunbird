@@ -299,6 +299,53 @@ pub struct WasmTab {
    pub priority: i32,
 }
 
+/// How a floating panel opens, beside the [`PageSpec`] it draws.
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "the flags of the WIT record it carries"
+)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FloatingPanelLook {
+   /// How wide the card is drawn, and what the plugin bounds that to. None
+   /// either way is unbounded.
+   pub width:         PanelWidth,
+   pub min_width:     Option<f32>,
+   pub max_width:     Option<f32>,
+   /// Window-relative pixels of its top-left corner, or the host's own
+   /// corner without them.
+   pub at:            Option<(f32, f32)>,
+   pub minimized:     bool,
+   /// Whether a press anywhere on it drags it, not only its header.
+   pub drag_anywhere: bool,
+   /// Which header controls it draws.
+   pub minimizable:   bool,
+   pub closable:      bool,
+   /// How tall its body may grow before it scrolls.
+   pub max_height:    PanelHeight,
+}
+
+/// How tall a floating panel's body may grow before it scrolls.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PanelHeight {
+   /// The host's own cap, just over half the screen.
+   #[default]
+   Standard,
+   Fixed(f32),
+   /// No cap: as tall as its nodes, which then never scroll.
+   Fit,
+}
+
+/// How wide a floating panel's card is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PanelWidth {
+   /// The host's own width.
+   #[default]
+   Standard,
+   Fixed(f32),
+   /// As wide as its widest row, bounded only by `min_width` and `max_width`.
+   Fit,
+}
+
 /// A wasm plugin's page: its title and the node tree it built.
 #[derive(Clone, Debug)]
 pub struct PageSpec {
@@ -873,6 +920,22 @@ pub trait Platform: Sync {
    fn show_user_panel(&self, _id: u64, _panel: Option<&PanelSpec>) {}
 
    fn remove_user_panel(&self, _id: u64) {}
+
+   /// Draws `page` as a floating panel over Discord's own window. Desktop
+   /// only, and `close_page` and `update_page` take it as any page.
+   fn open_floating_panel(
+      &self,
+      _id: u64,
+      _page: &PageSpec,
+      _look: &FloatingPanelLook,
+   ) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Changes an open floating panel in place. Desktop only.
+   fn set_floating_panel(&self, _id: u64, _look: &FloatingPanelLook) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
 
    /// Opens wasm page `id`. What the user does there reaches
    /// [`crate::wasm_page_event`].
