@@ -1752,6 +1752,7 @@ fn multiline(section: &ModalSection) -> bool {
    }
    match section {
       ModalSection::Tree { root, .. } => holds(root),
+      ModalSection::Field { multiline, .. } => *multiline,
       _ => false,
    }
 }

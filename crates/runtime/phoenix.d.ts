@@ -1638,6 +1638,9 @@ declare namespace Phoenix {
     /// on every change. Leave `value` alone while it is being typed in. Desktop only. In a
     /// floating panel it keeps the keyboard until a press lands on Discord itself, because a
     /// panel stops a press from reaching what is under it and that press is what clears
+    /// focus. A field has no submit callback of its own: Enter in a page runs that page's
+    /// primary footer button unless the page holds a multiline field, and in a floating
+    /// panel it does nothing.
     | {
         type: "field";
         title: string;
