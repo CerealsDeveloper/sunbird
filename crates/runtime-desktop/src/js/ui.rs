@@ -72,6 +72,7 @@ use crate::{
    double_click,
    emoji,
    forward,
+   gpui::BtnSize,
    holds::{
       self,
       Hold,
@@ -1355,6 +1356,11 @@ fn page_sections<'js>(
                      let primary = btn.get::<_, Option<bool>>("primary")?.unwrap_or(false);
                      let icon = checked_icon(ctx, plugin, btn.get::<_, Option<String>>("icon")?)?
                         .map(IconSpec::Mana);
+                     let size = match btn.get::<_, Option<String>>("size")?.as_deref() {
+                        Some("medium") => Some(BtnSize::Medium),
+                        Some("small") => Some(BtnSize::Small),
+                        _ => None,
+                     };
                      let on_press = btn.get::<_, Option<Function<'js>>>("onPress")?;
                      let btn_id = NEXT_BTN.fetch_add(1, Ordering::Relaxed);
                      if let Some(func) = on_press {
@@ -1363,6 +1369,7 @@ fn page_sections<'js>(
                      buttons.push(ModalButton {
                         label,
                         icon,
+                        size,
                         danger,
                         primary,
                         on_press: Arc::new(move || invoke_page_button(btn_id, None)),
@@ -1433,6 +1440,7 @@ fn page_sections<'js>(
                let at = sections.len();
                   new_controls.push((at, func));
                }
+                     };
                   description: sec.get::<_, Option<String>>("description")?,
                });
             },
@@ -1997,6 +2005,7 @@ fn page_button<'js>(
    ModalButton {
       label,
       icon: None,
+      size: None,
       danger,
       primary: false,
       on_press: Arc::new(move || invoke_page_button(btn_id, None)),
@@ -2121,6 +2130,7 @@ fn profile_sections<'js>(
                buttons: vec![ModalButton {
                   label,
                   icon: None,
+                  size: None,
                   danger: false,
                   primary: false,
                   on_press: Arc::new(move || {

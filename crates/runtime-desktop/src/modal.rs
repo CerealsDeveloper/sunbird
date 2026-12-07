@@ -171,6 +171,8 @@ pub struct ModalButton {
    /// empty. Discord's own `Button` has no icon field the locators reach,
    /// so one that asks for an icon is built here instead.
    pub icon:     Option<IconSpec>,
+   /// Which of Mana's two sizes to draw, where the plugin asked for one.
+   pub size:     Option<BtnSize>,
    pub danger:   bool,
    /// Drawn as the page's main action.
    pub primary:  bool,
@@ -1934,6 +1936,7 @@ pub fn open_choice(
             ModalButton {
                label:    option.label,
                icon:     None,
+               size:     None,
                danger:   option.danger,
                primary:  false,
                on_press: Arc::new(move || {
@@ -3506,8 +3509,16 @@ fn build_page_body(
                } else {
                   ButtonStyle::Secondary
                };
+               let size = b.size.unwrap_or(BtnSize::Small);
                let drawn = b.icon.as_ref().and_then(|icon| {
+                  icon_button(
                      &b.label,
+                     icon,
+                     style,
+                     size,
+                     false,
+                     false,
+                     Arc::clone(&b.on_press),
                   )
                });
                row = if let Some(btn) = drawn {
@@ -3523,6 +3534,7 @@ fn build_page_body(
                      &format!("sunbird-modal-btn-{sec_idx}-{btn_idx}"),
                      &b.label,
                      variant,
+                     size,
                      ModalAction::PageButton(Arc::clone(&b.on_press)),
                   )
                };
@@ -3801,6 +3813,7 @@ fn icon_button(
    label: &str,
    icon: &IconSpec,
    style: ButtonStyle,
+   size: BtnSize,
    active: bool,
    disabled: bool,
    on_press: OnPress,
@@ -3819,8 +3832,15 @@ fn icon_button(
    };
    let mut row = gpui::h_row(6.0, false)?;
    let icon_only = matches!(style, ButtonStyle::Icon) || label.is_empty();
+   // The row is ours rather than Mana's, so each size carries its own.
+   let (pad_x, pad_y, glyph_px, label_px) = match (size, icon_only) {
+      (BtnSize::Small, false) => (12.0, 6.0, 16.0, 13.0),
+      (BtnSize::Small, true) => (8.0, 6.0, 16.0, 13.0),
+      (BtnSize::Medium, false) => (16.0, 9.0, 18.0, 14.0),
+      (BtnSize::Medium, true) => (10.0, 9.0, 18.0, 14.0),
    };
    gpui::style_div(&mut row, |s| {
+      s.pad_xy(pad_x, pad_y);
       s.lengths(
          &s.at.corner_radii,
          gpui_px(if matches!(style, ButtonStyle::Pill) { 999.0 } else { 6.0 }),
@@ -3842,9 +3862,11 @@ fn icon_button(
          );
       }
    });
+   let mut glyph = gpui::svg_any(path, gpui_px(glyph_px), text)?;
    if !gpui::push_any(&mut row, &mut glyph) {
       return None;
    }
+   if !icon_only && let Some(line) = gpui::text_line(label, text, label_px, Some(500.0)) {
       row = gpui::push_div(row, line);
    }
    let action = register_modal_action(ModalAction::PageButton(on_press));
@@ -4267,6 +4289,7 @@ impl Tree<'_> {
          label,
          icon,
          style,
+         BtnSize::Small,
          active,
          disabled,
          Arc::new(move || {

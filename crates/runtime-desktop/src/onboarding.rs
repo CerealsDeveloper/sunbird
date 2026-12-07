@@ -117,6 +117,7 @@ fn spec() -> PageModalSpec {
             buttons: vec![ModalButton {
                label:    "Save & Continue".to_owned(),
                icon:     None,
+               size:     None,
                danger:   false,
                primary:  true,
                on_press: Arc::new(|| {
