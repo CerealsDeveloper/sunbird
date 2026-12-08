@@ -31,11 +31,17 @@ use crate::gpui::{
 type ScrollNewFn = unsafe extern "C" fn() -> usize;
 type SetOffsetFn = unsafe extern "C" fn(*const usize, f32, f32);
 
+/// The thumb's width, the clear space left of it, and the shortest it is
+/// drawn, so a very long body still leaves one to grab. The thumb itself sits
+/// against the box's right edge, so a card's own padding is the only space
+/// outside it and both sides of the card read the same.
 const WIDTH: f32 = 6.0;
+const GAP: f32 = 4.0;
 const MIN_THUMB: f32 = 24.0;
 /// The strip kept clear for the thumb, so a box's content never runs under
 /// it. Only while a thumb is drawn, so a box that does not scroll is as wide
 /// as the rest of its card.
+const GUTTER: f32 = GAP + WIDTH;
 /// Overflow under this is a rounding difference, not content to scroll.
 const WORTH_IT: f32 = 1.0;
 const POSITION_ABSOLUTE: u8 = 1;
@@ -215,6 +221,7 @@ fn thumb(index: usize, at: Travel) -> Option<RawDiv> {
    gpui::style_div(&mut div, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
       s.length(s.at.inset[0], gpui_px(top));
+      s.length(s.at.inset[1], gpui_px(0.0));
       s.length(s.at.size[0], gpui_px(WIDTH));
       s.length(s.at.size[1], gpui_px(height));
       s.lengths(&s.at.corner_radii, gpui_px(WIDTH / 2.0));
