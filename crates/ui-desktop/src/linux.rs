@@ -1,5 +1,7 @@
 //! Linux desktop backend through the usual freedesktop command-line helpers,
-//! so the crate links nothing beyond libc.
+//! so the crate links nothing beyond libc. The pointer and Discord's window
+//! come from GPUI's own mouse-move events (see `note_pointer`), since nothing
+//! answers either for a native Wayland surface.
 
 use std::{
    collections::HashMap,
@@ -33,6 +35,7 @@ use crate::{
    Error,
    NotifyCaps,
    Pick,
+   Pointer,
    Progress,
    TrayAction,
 };
@@ -312,6 +315,14 @@ const fn platform(message: String) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
+   fn pointer() -> Option<Pointer> {
+      crate::noted_pointer()
+   }
+
+   fn window_size() -> Option<(f32, f32)> {
+      crate::noted_window()
+   }
+
    fn alert(title: &str, body: &str) {
       let shown = dialog("zenity", &[
          "--warning",

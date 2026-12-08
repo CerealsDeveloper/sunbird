@@ -17,7 +17,10 @@ use std::{
    path::PathBuf,
    sync::{
       Arc,
+      Mutex,
+      MutexGuard,
       OnceLock,
+      PoisonError,
       atomic::{
          AtomicBool,
          Ordering,
@@ -430,22 +433,53 @@ pub fn pointer() -> Option<Pointer> {
    Os::pointer()
 }
 
+/// The last pointer `note_pointer` recorded, which is what Linux reports.
+static NOTED: Mutex<Option<Pointer>> = Mutex::new(None);
 
+fn noted() -> MutexGuard<'static, Option<Pointer>> {
+   NOTED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Records the pointer from a GPUI mouse-move event, in the window's points.
+/// Linux reads the pointer this way, since a native Wayland window is not
+/// visible to an X query, so every other OS ignores it.
+pub fn note_pointer(x: f32, y: f32, primary_down: bool) {
+   *noted() = Some(Pointer { x, y, primary_down });
 }
 
+/// Records that the primary button is down.
 ///
+/// GPUI reports a held button only with the next move, so a drag read straight
+/// after a press would see the button up and end on the frame that started it.
+/// Ignored where the OS answers the pointer itself.
+pub fn note_press() {
+   if let Some(at) = noted().as_mut() {
+      at.primary_down = true;
    }
 }
 
+/// The last window `note_window` recorded, which is what Linux reports.
+static WINDOW: Mutex<Option<(f32, f32)>> = Mutex::new(None);
 
+/// Records Discord's window, in points, measured from an element laid out
+/// across it.
 ///
+/// Linux reads the window this way, since Wayland hands a client no geometry
+/// and X cannot see its surface; every other OS asks its own API.
+pub fn note_window(width: f32, height: f32) {
+   if width > 0.0 && height > 0.0 {
+      *WINDOW.lock().unwrap_or_else(PoisonError::into_inner) = Some((width, height));
    }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn noted_window() -> Option<(f32, f32)> {
+   *WINDOW.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn noted_pointer() -> Option<Pointer> {
+   *noted()
 }
 
 /// The primary screen's size, or `None` where this OS has no reader yet.

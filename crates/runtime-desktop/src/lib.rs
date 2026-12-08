@@ -70,6 +70,7 @@ mod observers;
 mod onboarding;
 mod os;
 mod pending_delete;
+mod pointer_track;
 mod reactions;
 mod ready;
 mod recovery;
@@ -80,6 +81,7 @@ mod restart;
 mod roles;
 mod rows;
 mod safe_mode;
+mod scrollbar;
 mod selectable;
 mod server_list;
 mod server_tooltip;
@@ -511,6 +513,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    if X86_CODE {
       selectable::install(&ix);
       edge_scroll::install(&ix);
+      pointer_track::install(&ix);
+      scrollbar::install(&ix);
    }
    let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
    health::record("notices", health::Kind::Feature, modal.clone());
