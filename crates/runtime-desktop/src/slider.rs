@@ -94,6 +94,7 @@ pub fn add_grab(grab: Grab) -> usize {
 
 /// Starts a drag from the thumb at `index`, as its press listener saw it.
 pub fn start(index: usize) {
+   phoenix_ui_desktop::note_press();
    let Some(pointer) = phoenix_ui_desktop::pointer() else {
       return;
    };

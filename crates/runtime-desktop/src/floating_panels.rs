@@ -443,6 +443,7 @@ fn begin_drag(panel: u64) {
    }
       return;
    }
+   phoenix_ui_desktop::note_press();
    let Some(pointer) = phoenix_ui_desktop::pointer() else {
       return;
    };
@@ -490,6 +491,7 @@ fn toggle_minimized(panel: u64) {
 /// Called during a GPUI render with its live `window` and `app` pointers.
 pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    let dragging = step_drag();
+   let scrolling = crate::scrollbar::step();
    let drawn: Vec<Drawn> = panels()
       .iter()
       .map(|panel| {
@@ -508,12 +510,19 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    if drawn.is_empty() {
       return None;
    }
+   // The container spans the window but carries no background and takes no
+   // press, so it never paints and never swallows one: only the cards below
    // it get a hitbox.
    let mut stack = gpui::raw_div()?;
    gpui::style_div(&mut stack, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
       s.lengths(&s.at.inset, gpui_px(0.0));
    });
+   // A mouse-move listener takes no press. This one spans the window, so it
+   // hears moves the cards below it never see, and its own bounds are the
+   // window every panel is held inside.
+   crate::pointer_track::track(&mut stack);
+   crate::pointer_track::track_window(&mut stack);
    for panel in drawn {
       // SAFETY: the render's live window and app, as supplied by the caller.
       if let Some(card) = unsafe { panel_card(&panel, window, app) }
@@ -522,6 +531,7 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          stack = gpui::push_div(stack, frame);
       }
    }
+   if dragging || scrolling {
       // SAFETY: the render's live window and app, as supplied by the caller.
       if !unsafe { crate::modal::request_animation_frame(window, app) } {
          pump_drag();
@@ -621,6 +631,9 @@ unsafe fn panel_card(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Op
       // scroll, since GPUI hands a scroll to every box under the pointer
       // and only an occluding hitbox would stop the one behind.
       let body = match body_cap(panel) {
+         Some(px) => {
+            let id = format!("sunbird-panel-{id}");
+            crate::scrollbar::bar(crate::modal::scrollable(body, &id, px), &id)
          },
          None => body,
       };
