@@ -121,6 +121,8 @@ struct Page {
    root:    Arc<Mutex<NodeData>>,
    /// Set when the plugin opened the page as a dialog.
    dialog:  Option<Dialog>,
+   /// Set when the plugin opened it as a floating panel with a header tree.
+   header:  Option<Arc<Mutex<NodeData>>>,
    /// The node behind each key of the last drawing.
    keys:    BTreeMap<u32, Weak<Mutex<NodeData>>>,
 }
@@ -144,6 +146,7 @@ impl Page {
                footer:   dialog.footer.as_ref().map(|footer| draw(footer, keys)),
             }
          }),
+         header: self.header.as_ref().map(|header| draw(header, keys)),
       }
    }
 
@@ -156,6 +159,9 @@ impl Page {
          .and_then(|dialog| dialog.footer.as_ref())
       {
          lock(footer).page = None;
+      }
+      if let Some(header) = &self.header {
+         lock(header).page = None;
       }
    }
 }
@@ -419,8 +425,20 @@ impl Guest {
       root: &Resource<Node>,
       how: How<'_>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
-      self.show(title, root, None, tab)
+      self.show(title, root, None, None, how)
+   }
 
+   /// Shows `root`'s tree as a floating panel, with `header`'s nodes in its
+   /// header beside the collapse and close controls.
+   pub(crate) fn show_panel(
+      &mut self,
+      title: String,
+      root: &Resource<Node>,
+      header: Option<&Resource<Node>>,
+      look: crate::platform::FloatingPanelLook,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      let header = header.map(|header| self.free_tree(header)).transpose()?;
+      self.show(title, root, None, header, How::Floating(look))
    }
 
    /// Shows `root`'s tree as a dialog, with `footer`'s buttons in its footer.
@@ -436,7 +454,7 @@ impl Guest {
          size: dialog.size.into(),
          footer,
       };
-      self.show(dialog.title, root, Some(shown), None)
+      self.show(dialog.title, root, Some(shown), None, How::Page)
    }
 
    /// A tree no page shows and no node holds, which a page can show.
@@ -459,12 +477,19 @@ impl Guest {
       title: String,
       root: &Resource<Node>,
       dialog: Option<Dialog>,
+      header: Option<Arc<Mutex<NodeData>>>,
       how: How<'_>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       let tree = self.free_tree(root)?;
-      if let Some(footer) = dialog.as_ref().and_then(|dialog| dialog.footer.as_ref())
-         && Arc::ptr_eq(footer, &tree)
+      // Neither the footer nor the header may be the root as well: the page
+      // would hold the same nodes twice and draw them in two places.
+      let twice = |other: &Arc<Mutex<NodeData>>| Arc::ptr_eq(other, &tree);
+      if dialog
+         .as_ref()
+         .and_then(|dialog| dialog.footer.as_ref())
+         .is_some_and(twice)
+         || header.as_ref().is_some_and(twice)
       {
          return Err(ui::UiError::WrongKind);
       }
@@ -474,6 +499,7 @@ impl Guest {
          title,
          root: Arc::clone(&tree),
          dialog,
+         header,
          keys: BTreeMap::new(),
       };
       let mut keys = BTreeMap::new();
@@ -485,6 +511,9 @@ impl Guest {
          .and_then(|dialog| dialog.footer.as_ref())
       {
          lock(footer).page = Some(id);
+      }
+      if let Some(header) = &page.header {
+         lock(header).page = Some(id);
       }
       lock(&PAGES).insert(id, Page { keys, ..page });
       let shown = match how {

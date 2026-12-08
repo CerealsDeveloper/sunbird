@@ -220,6 +220,14 @@ const fn panel_chrome(look: &FloatingPanelLook) -> floating_panels::Chrome {
    }
 }
 
+/// Wasm page `id`'s header tree, which only a floating panel draws.
+fn page_header(id: u64, page: &PageSpec) -> Option<Arc<floating_panels::HeaderExtra>> {
+   page.header.as_ref().map(|root| {
+      Arc::new(floating_panels::HeaderExtra {
+         root:     root.clone(),
+         on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
+      })
+   })
 }
 
 /// Wasm page `id` as a modal page holding its tree.
@@ -1028,6 +1036,7 @@ impl Platform for Desktop {
             at:        look.at.unwrap_or((24.0, 80.0)),
             minimized: look.minimized,
             chrome:    panel_chrome(look),
+            header:    page_header(id, page),
             on_close:  Some(dismissed),
          },
       );
@@ -1067,6 +1076,10 @@ impl Platform for Desktop {
 
    fn update_page(&self, id: u64, page: &PageSpec) {
       if floating_panels::update(id, page_modal(id, page)) {
+         // A panel's header is its own tree, so it is replaced beside the
+         // body rather than being part of it: this is what a badge's new
+         // number rides in.
+         floating_panels::set_header(id, page_header(id, page));
          return;
       }
       let shown = PAGES

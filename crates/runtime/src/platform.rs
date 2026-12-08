@@ -353,6 +353,11 @@ pub struct PageSpec {
    pub root:   PageNode,
    /// Set when the plugin opened it as a dialog.
    pub dialog: Option<DialogSpec>,
+   /// A second tree, drawn in a floating panel's header beside the collapse
+   /// and close controls: a count badge, a button, or a row of them. Only a
+   /// floating panel has a header to draw it in, and every other surface
+   /// leaves it alone.
+   pub header: Option<PageNode>,
 }
 
 /// What makes a page a dialog.

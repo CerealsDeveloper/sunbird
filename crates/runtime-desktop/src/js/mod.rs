@@ -77,6 +77,11 @@ pub struct Desktop<'js> {
    /// id per redraw like the buttons: a drag or a keystroke holds one
    /// callback across the redraws it causes, so the key has to outlive them.
    pub page_controls:    RefCell<HashMap<(u64, usize), (String, Function<'js>)>>,
+   /// What a floating panel's own header items press, keyed by the panel and
+   /// the item's place in its header. Kept apart from `page_controls`
+   /// because a header is replaced on its own, which is how a plugin feeds
+   /// it a new count, and that must leave the body's handlers alone.
+   pub panel_headers:    RefCell<HashMap<(u64, usize), (String, Function<'js>)>>,
    /// `phoenix.ui.notify` `onPress` callbacks, keyed by banner ID.
    pub notices:          RefCell<HashMap<u64, (String, Function<'js>)>>,
    /// `phoenix.ui.showFloatingPanel` panels, keyed by floating panel id.
@@ -191,6 +196,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
       .borrow_mut()
       .retain(|_, (plugin, _)| plugin != name);
    registry
+      .panel_headers
       .borrow_mut()
       .retain(|_, (plugin, _)| plugin != name);
    crate::floating_panels::close_owner(name);

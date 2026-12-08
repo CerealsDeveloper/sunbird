@@ -3471,15 +3471,30 @@ pub unsafe fn draw_page_body(
    build_page_body(MODAL_SYM.get()?, spec, page, width, window, app)
 }
 
+/// `root`'s nodes drawn somewhere other than a body: a floating panel's
+/// header. They are the nodes a page draws, so a press or a pick reports
+/// through `on_event` like the body's own, and `page` numbers them in the
+/// same ids as the body it belongs to.
 ///
 /// # Safety
 ///
 /// Called during a GPUI render with its live `window` and `app` pointers.
+pub unsafe fn draw_page_nodes(
+   root: &PageNode,
    page: u64,
+   on_event: &Arc<dyn Fn(PageEvent) + Send + Sync>,
    window: *mut c_void,
    app: *mut c_void,
 ) -> Option<RawDiv> {
+   Tree {
+      msym: MODAL_SYM.get()?,
+      page,
+      on_event,
+      window,
+      app,
+      compact: true,
    }
+   .build(root)
 }
 
 #[expect(clippy::too_many_lines, reason = "one arm per section kind")]
@@ -3676,11 +3691,13 @@ fn build_page_body(
             toggle,
             options,
          } => {
-            let block = titled_block(6.0, Some(label), description.as_deref())?;
+            let mut block = titled_block(6.0, Some(label), description.as_deref())?;
+            crate::floating_panels::leave_press_to_control(&mut block);
             let select = Select {
                id,
                chosen,
-               open: *open,
+               // A section's own menu, where the plugin's spec keeps no state.
+               open: *open || page_select_open(id),
                checks: *checks,
                toggle,
                options,
@@ -3716,6 +3733,7 @@ fn build_page_body(
                on_event,
                window,
                app,
+               compact: false,
             };
             if let Some(div) = tree.build(root) {
                body = push_section(body, div, frame);
@@ -3726,13 +3744,30 @@ fn build_page_body(
    Some(body)
 }
 
+/// The one page select showing a menu of ours, by its element id. Discord's
+/// own select opens itself, so this is only for a build without one, where
+/// the spec a page is rebuilt from carries no state of its own to put it in.
+static PAGE_SELECT: Mutex<Option<String>> = Mutex::new(None);
 
+/// Shows `id`'s menu, or hides it when it is the one already showing.
+pub fn toggle_page_select(id: &str) {
+   let mut open = PAGE_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
+   *open = (open.as_deref() != Some(id)).then(|| id.to_owned());
+   drop(open);
+   refresh_overlays();
 }
 
+/// Hides whichever page select is showing its menu, as picking an option does.
+pub fn close_page_select() {
+   *PAGE_SELECT.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
+fn page_select_open(id: &str) -> bool {
+   PAGE_SELECT
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
+      .as_deref()
+      == Some(id)
 }
 
 /// Discord's own single select where this build has one, else Sunbird's
@@ -3802,6 +3837,10 @@ struct Tree<'a> {
    on_event: &'a Arc<dyn Fn(PageEvent) + Send + Sync>,
    window:   *mut c_void,
    app:      *mut c_void,
+   /// Drawn in a panel's header rather than a body, where Discord's own
+   /// button is half again as tall as the line the collapse and close
+   /// controls sit on: a button is drawn like those instead.
+   compact:  bool,
 }
 
 /// A button with an icon on it, which Discord's own `Button` has no field
@@ -3888,6 +3927,7 @@ impl Tree<'_> {
       div
    }
 
+   #[expect(clippy::too_many_lines, reason = "one arm per node kind")]
    fn build(&self, node: &PageNode) -> Option<RawDiv> {
       match &node.kind {
          PageKind::Row { gap, align, wrap } => {
@@ -3940,6 +3980,12 @@ impl Tree<'_> {
          PageKind::Button {
             label,
             icon,
+            style,
+            disabled,
+            ..
+         } if self.compact => self.chrome_button(node, label, icon.as_ref(), *style, *disabled),
+         PageKind::Button {
+            label,
             icon,
             style,
             active,
@@ -4016,6 +4062,7 @@ impl Tree<'_> {
             )?;
             let mut wrap = gpui::raw_div()?;
             gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+            crate::floating_panels::leave_press_to_control(&mut wrap);
             gpui::push_any(&mut wrap, &mut group).then_some(wrap)
          },
          PageKind::Checkbox { label, checked } => {
@@ -4032,6 +4079,7 @@ impl Tree<'_> {
                action,
             )?;
             let mut row = gpui::h_row(0.0, false)?;
+            crate::floating_panels::leave_press_to_control(&mut row);
             gpui::push_any(&mut row, &mut checkbox).then_some(row)
          },
          PageKind::Badge { text, color } => {
@@ -4134,6 +4182,7 @@ impl Tree<'_> {
       let mut element = unsafe { gpui::hosted::slider(&id, (&raw const entity).cast(), &marks) }?;
       let mut wrap = gpui::raw_div()?;
       gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+      crate::floating_panels::leave_press_to_control(&mut wrap);
       gpui::push_any(&mut wrap, &mut element).then_some(wrap)
    }
 
@@ -4176,6 +4225,7 @@ impl Tree<'_> {
          action,
       )?;
       let mut row = gpui::h_row(0.0, false)?;
+      crate::floating_panels::leave_press_to_control(&mut row);
       gpui::push_any(&mut row, &mut control).then_some(row)
    }
 
@@ -4219,6 +4269,7 @@ impl Tree<'_> {
          .unwrap_or_default();
       let mut block = gpui::v_stack(0.0)?;
       gpui::style_div(&mut block, |s| s.length(s.at.size[0], W_FULL));
+      crate::floating_panels::leave_press_to_control(&mut block);
       let id = self.id(node);
       let select = Select {
          id: &id,
@@ -4252,25 +4303,65 @@ impl Tree<'_> {
             on_event(PageEvent::Pressed(key));
          }
       }));
-      let wrap = gpui::raw_div()?;
+      let mut wrap = gpui::raw_div()?;
+      // A press on a button is the button's, not the card's or the header's
+      // under it: a panel that drags anywhere would otherwise move while
+      // one is being pressed.
+      crate::floating_panels::leave_press_to_control(&mut wrap);
       Some(push_modal_button(wrap, &self.id(node), label, variant, BtnSize::Small, action))
    }
 
+   /// A button drawn like a panel header's own collapse and close controls:
+   /// a glyph or a short label on the header's line, with none of Discord's
+   /// button around it. What `compact` asks for, since a header is 20 points
+   /// tall and Discord's smallest button is not.
+   fn chrome_button(
       &self,
       node: &PageNode,
       label: &str,
+      icon: Option<&IconSpec>,
       style: ButtonStyle,
       disabled: bool,
    ) -> Option<RawDiv> {
+      let pal = crate::mana_theme::sunbird_palette();
+      let color = match style {
+         ButtonStyle::Danger => crate::mana_theme::color_to_hsla(pal.danger, None),
+         ButtonStyle::Primary => crate::mana_theme::color_to_hsla(pal.accent, None),
+         _ => crate::mana_theme::color_to_hsla(pal.text_muted, None),
       };
+      let mut div = gpui::raw_div()?;
+      gpui::style_div(&mut div, |s| {
+         s.length(s.at.font_size, gpui_px(15.0));
+         s.length(s.at.line_height, gpui_px(20.0));
+         s.hsla(s.at.text_color, color);
+         s.lengths(&[s.at.padding[1], s.at.padding[3]], gpui_px(4.0));
+         s.float(s.at.flex_shrink, 0.0);
+         if disabled {
+            s.float(s.at.opacity, 0.5);
+         }
       });
+      let drawn = if let Some(path) = icon.and_then(crate::icons::path) {
+         let mut glyph = gpui::svg_any(path, gpui_px(16.0), color)?;
+         gpui::push_any(&mut div, &mut glyph)
       } else {
+         let mut line = gpui::str_to_any(label)?;
+         gpui::push_any(&mut div, &mut line)
       };
+      if !drawn {
+         return None;
       }
       if disabled {
+         return Some(div);
       }
       let on_event = Arc::clone(self.on_event);
       let key = node.key;
+      let action = register_modal_action(ModalAction::PageButton(Arc::new(move || {
+         on_event(PageEvent::Pressed(key));
+      })));
+      gpui::pointing(&mut div);
+      // Its own press, so the header's drag listener never sees it.
+      crate::floating_panels::leave_press_to_control(&mut div);
+      listen_mouse_down(&mut div, (action + 1) as *mut u8, &MODAL_PRESS_VTBL).then_some(div)
    }
 
    /// [`icon_button`] for a node, pressed as its key.
@@ -4325,6 +4416,7 @@ impl Tree<'_> {
       let mut element = unsafe { page_field(self.window, self.app, &field) }?;
       let mut wrap = gpui::raw_div()?;
       gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+      crate::floating_panels::leave_press_to_control(&mut wrap);
       gpui::push_any(&mut wrap, &mut element).then_some(wrap)
    }
 
@@ -4378,6 +4470,11 @@ struct PageFieldSpec<'a> {
 
 /// What a page's body is wide inside the card Discord sizes itself, which
 /// nothing here reads back. Only a slider's feel depends on it: a drag maps
+/// pointer travel to the track. How wide Discord draws its settings pane is
+/// its own business and changes with the window, so this is the width a track
+/// takes for itself there ([`BodyWidth::Fitted`]) rather than a guess at the
+/// pane: stretched across a pane wider than this, a thumb runs ahead of the
+/// pointer by however much the guess was out.
 const PAGE_WIDTH: f32 = 420.0;
 
 /// How wide the body a page draws into is.
@@ -4500,7 +4597,11 @@ fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
          s.length(s.at.size[0], W_FULL);
       } else {
          // A body of unknown width would stretch the track to something a
+         // drag cannot map to, so it takes the width the drag assumes, and
+         // holds it in a body too narrow for it rather than being shrunk to
+         // a width the drag would then be out by.
          s.length(s.at.size[0], gpui_px(row.width.px()));
+         s.float(s.at.flex_shrink, 0.0);
       }
       s.length(s.at.size[1], gpui_px(THUMB_PX));
    });
@@ -4651,6 +4752,7 @@ fn field_block(
    if let Some(mut element) = unsafe { page_field(window, app, field) } {
       let mut wrap = gpui::raw_div()?;
       gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+      crate::floating_panels::leave_press_to_control(&mut wrap);
       if gpui::push_any(&mut wrap, &mut element) {
          block = gpui::push_div(block, wrap);
       }
@@ -4819,6 +4921,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    ) = match modal_snapshot {
       Snapshot::Page(spec) => {
          let body =
+            build_page_body(msym, &spec, instance_id, BodyWidth::Fitted(PAGE_WIDTH), window, app);
          let buttons = spec.sections.iter().filter_map(|section| {
             match section {
                ModalSection::Footer(buttons) => Some(buttons),
@@ -4918,6 +5021,7 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             frames: Vec::new(),
          };
          let body =
+            build_page_body(msym, &spec, instance_id, BodyWidth::Fitted(PAGE_WIDTH), window, app);
          (spec.title, None, 2, body, footer)
       },
       Snapshot::CodeEditor(ed) => {
