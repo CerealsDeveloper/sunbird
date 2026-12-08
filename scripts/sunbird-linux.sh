@@ -299,7 +299,7 @@ case \$(cat "\$home/version" 2>/dev/null) in
    *-pre.*) have=prerelease ;;
    *) have=stable ;;
 esac
-manifest= version=
+manifest= version= kept=
 if [ "\${1:-}" = --update ] || [ ! -f "\$home/libphoenix.so" ] || [ "\$have" != "\$channel" ] ||
    ! grep -qx 'auto_update=false' "\$conf" 2>/dev/null; then
    manifest=\$(fetch --max-time 5 "\$base/version.json")
@@ -374,22 +374,36 @@ if [ "\$from" = "\$base/plugins/\$loader" ] && [ -n "\$version" ] && [ -n "\$bui
    case \$pin in *[!0-9.]* | .* | *.) pin= ;; esac
    if [ -n "\$pin" ] && older "\$build" "\$pin"; then
       echo "Keeping Sunbird \$(cat "\$home/version") until Discord \$pin is downloaded." >&2
-      version=
+      version= kept=1
    fi
 fi
-if [ -n "\$version" ] && [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; then
+if [ -n "\$version" ] && { [ "\${1:-}" = --update ] || [ ! -f "\$home/libphoenix.so" ] ||
+   [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; }; then
    # A captive portal's page would otherwise replace the loader, and ld.so
    # skips a preload it can't map, starting Discord without Sunbird.
    tmp=\$(mktemp "\$home/libphoenix.so.XXXXXX")
    if fetch --max-time 60 -o "\$tmp" "\$from" &&
       [ -n "\$want" ] && [ "\$(crc32 "\$tmp")" = "\$want" ]; then
-      mv "\$tmp" "\$home/libphoenix.so"
-      echo "\$version" >"\$home/version"
+      # Stage the version before replacing the loader. Renaming it also works
+      # when the previous version file is read-only.
+      if [ ! -d "\$home/version" ] && printf '%s\\n' "\$version" >"\$tmp.version" &&
+         mv -f "\$tmp" "\$home/libphoenix.so" &&
+         mv -fT "\$tmp.version" "\$home/version"; then
+         :
+      else
+         rm -f "\$tmp" "\$tmp.version"
+         echo "Couldn't install the verified Sunbird loader in \$home." >&2
+         [ "\${1:-}" != --update ] || exit 1
+      fi
    else
       rm -f "\$tmp"
+      [ "\${1:-}" != --update ] || exit 1
    fi
 fi
-[ "\${1:-}" = --update ] && exit 0
+if [ "\${1:-}" = --update ]; then
+   { [ -n "\$version" ] || [ -n "\$kept" ]; } && [ -f "\$home/libphoenix.so" ]
+   exit \$?
+fi
 # Without the loader Discord would only show its access gate.
 if [ ! -f "\$home/libphoenix.so" ]; then
    msg="Sunbird hasn't been downloaded yet. Check your connection and open Sunbird again."
@@ -500,7 +514,7 @@ Categories=Network;InstantMessaging;
 EOF
 command -v update-desktop-database >/dev/null && update-desktop-database "$data/applications" || true
 
-if [ -n "$launcher_only" ] && [ -f "$home/libphoenix.so" ]; then
+if [ -n "$launcher_only" ]; then
    echo "Sunbird's launcher is refreshed."
    exit 0
 fi
@@ -508,11 +522,10 @@ fi
 # First download now, so a missing network shows up here rather than as a
 # Discord without Sunbird.
 echo "Downloading Sunbird${channel:+ ($channel)}..."
-rm -f "$home/version"
-SUNBIRD_CHANNEL=$channel "$home/sunbird" --update
-if [ -f "$home/libphoenix.so" ]; then
+if SUNBIRD_CHANNEL=$channel "$home/sunbird" --update; then
    echo "Sunbird is installed. Open \"Sunbird\" from your app menu to start Discord with it."
 else
-   echo "Installed, but downloading Sunbird failed. It will retry each time you open it." >&2
+   echo "Couldn't complete the Sunbird loader update. Run the installer again to retry." >&2
+   exit 1
 fi
 echo "It runs Discord from $discord: if you move or replace that file, run this again."

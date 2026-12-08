@@ -156,6 +156,23 @@ main() {
       printf '%s\n' "$script" | SUNBIRD_CHANNEL=$channel sh -s -- "$@"
    }
 
+   replace_with_backup() {
+      src=$1
+      dest=$2
+      backup=
+      if [ -e "$dest" ]; then
+         backup=$unpacked.old
+         mv "$dest" "$backup"
+      fi
+      if ! mv "$src" "$dest"; then
+         if [ -n "$backup" ] && ! mv "$backup" "$dest"; then
+            echo "Couldn't restore the previous Discord installation. It remains at $backup." >&2
+         fi
+         exit 1
+      fi
+      [ -z "$backup" ] || rm -rf "$backup"
+   }
+
    if [ -n "$uninstall" ]; then
       if [ -n "$installed" ]; then
          if [ "$os" = macos ]; then
@@ -190,12 +207,13 @@ main() {
    list=$(mktemp)
    package=
    unpacked=
+   decode_status=
    tty_mode=
    # Keys stay hidden until the end, and ones typed meanwhile are dropped instead
    # of echoing as escape codes or landing on the shell prompt afterwards.
    cleanup() {
-      rm -f "$list" "$package"
-      [ -z "$unpacked" ] || rm -rf "$unpacked" "$unpacked.old"
+      rm -f "$list" "$package" "$decode_status"
+      [ -z "$unpacked" ] || rm -rf "$unpacked"
       if [ -n "$tty_mode" ]; then
          stty min 0 time 0 <&3
          dd bs=4096 count=1 <&3 >/dev/null 2>&1
@@ -240,10 +258,10 @@ main() {
    # none, the recommended build is taken.
    if true 2>/dev/null 3<>/dev/tty; then
       exec 3<>/dev/tty
-      echo "Discord Phoenix builds for $os-$arch (arrows to move, Space to select, Enter to install):"
+      echo "Discord Phoenix builds for $os-$arch (arrows to move, Space to select, Enter to install, Esc to cancel):"
       tty_mode=$(stty -g <&3)
       trap 'exit 130' INT TERM
-      stty -icanon -echo min 1 <&3
+      stty -icanon -echo min 1 time 0 <&3
       esc=$(printf '\033')
       printf '\033[?25l' >&3
       while :; do
@@ -259,7 +277,14 @@ main() {
          fi
          key=$(dd bs=1 count=1 <&3 2>/dev/null)
          case $key in
-            "$esc") key=$(dd bs=1 count=2 <&3 2>/dev/null) ;;
+            "$esc")
+               # Arrow keys send two more bytes; Escape alone must not wait
+               # indefinitely for a suffix or consume a later confirmation.
+               stty min 0 time 1 <&3
+               key=$(dd bs=1 count=2 <&3 2>/dev/null)
+               [ -n "$key" ] || exit 1
+               stty min 1 time 0 <&3
+               ;;
          esac
          case $key in
             '') break ;;
@@ -307,7 +332,15 @@ EOF
 
    echo "Unpacking..."
    unpacked=$(mktemp -d "$parent/.install-discord.XXXXXX")
-   unbrotli <"$package" | tar -x -C "$unpacked" --strip-components=1 files
+   decode_status=$(mktemp)
+   # tar can finish before brotli detects an error. Drain any remaining output
+   # and require both commands to succeed before touching the current install.
+   if ! { unbrotli <"$package" && printf 'ok\n' >"$decode_status"; } |
+         { tar -x -C "$unpacked" --strip-components=1 files && cat >/dev/null; } ||
+      [ ! -s "$decode_status" ]; then
+      echo "Couldn't unpack Discord's package." >&2
+      exit 1
+   fi
    if [ "$os" = macos ]; then
       name=$(cd "$unpacked" && ls -d -- *.app 2>/dev/null | head -n 1)
       [ -n "$name" ] || { echo "Discord's package has no app in it" >&2; exit 1; }
@@ -316,8 +349,7 @@ EOF
          echo "$app is already there and this script didn't install it, so it won't replace it." >&2
          exit 1
       fi
-      [ ! -e "$app" ] || mv "$app" "$unpacked.old"
-      mv "$unpacked/$name" "$app" || { [ ! -e "$unpacked.old" ] || mv "$unpacked.old" "$app"; exit 1; }
+      replace_with_backup "$unpacked/$name" "$app"
       # The app another Discord channel's build installed before.
       [ -z "$installed_app" ] || [ "$installed_app" = "$name" ] || rm -rf "${dir:?}/$installed_app"
       # A Sunbird set up for the old folder starts the app in it until the
@@ -340,8 +372,7 @@ EOF
          [ -n "$app" ] || { echo "The downloaded package has no runnable Discord executable" >&2; exit 1; }
       fi
       echo "$version" >"$unpacked/$stamp"
-      [ ! -e "$dir" ] || mv "$dir" "$unpacked.old"
-      mv "$unpacked" "$dir" || { mv "$unpacked.old" "$dir"; exit 1; }
+      replace_with_backup "$unpacked" "$dir"
       clear_staged
       dir=$(cd "$dir" && pwd)
       echo "Discord $version is in $dir"
