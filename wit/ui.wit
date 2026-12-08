@@ -407,7 +407,13 @@ interface ui {
    /// under `root`.
    open-dialog: func(dialog: dialog, root: borrow<node>, footer: option<borrow<node>>) -> result<mounted, ui-error>;
    /// `root` as a floating panel over Discord's own window, drawn like a page and redrawn as
+   /// nodes change. Desktop only.
    /// The root's tag gets `dismissed` when the user closes it.
+   /// `header` is a second tree drawn in the panel's header, before the collapse and close
+   /// controls: a count badge, a button, or a row of them. It is redrawn as its own nodes
+   /// change, so a badge's number is `node.update-badge` on the node the plugin kept, with no
+   /// call on the panel itself. A tree already on a page is refused with `wrong-kind`.
+   open-floating-panel: func(panel: floating-panel, root: borrow<node>, header: option<borrow<node>>) -> result<mounted, ui-error>;
    /// Changes an open floating panel without closing it: everything `floating-panel` carries
    /// but its `title`, which stays as it opened. `at` of none leaves it where it is.
    /// `not-found-in-this-build` once it is closed.

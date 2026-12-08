@@ -20,9 +20,15 @@ use std::{
       },
    },
    thread,
+   time::{
+      Duration,
+      Instant,
    },
 };
 
+use phoenix_runtime::{
+   PageEvent,
+   PageNode,
 };
 
 use crate::{
@@ -69,11 +75,21 @@ struct FloatingPanel {
    at:        (f32, f32),
    minimized: bool,
    chrome:    Chrome,
+   /// What the plugin draws in the header, if anything.
+   header:    Option<Arc<HeaderExtra>>,
    /// Run when its own cross closed it, for a caller with no JS handler of
    /// its own, like a wasm plugin's page.
    on_close:  Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
+/// What a plugin draws in a panel's header, before the collapse and close
+/// controls: the nodes a page is built from, so a count badge, a button, or
+/// a row of them. A press or a pick in one reports through `on_event` the
+/// way the body's sections do, and the plugin feeds it new numbers by
+/// handing the panel a new tree ([`set_header`]).
+pub struct HeaderExtra {
+   pub root:     PageNode,
+   pub on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
 }
 
 /// A panel as one frame draws it, taken under the lock and used after it.
@@ -83,6 +99,7 @@ struct Drawn {
    at:        (f32, f32),
    minimized: bool,
    chrome:    Chrome,
+   header:    Option<Arc<HeaderExtra>>,
 }
 
 /// A drag in progress: which panel, where the pointer was when it started,
@@ -96,6 +113,16 @@ struct Drag {
 
 static FLOATING_PANELS: Mutex<Vec<FloatingPanel>> = Mutex::new(Vec::new());
 static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
+/// When a press last landed on a control inside a card. A card that drags
+/// anywhere hears a press after the control under the pointer does, since the
+/// bubble phase runs innermost first, so a reading left here leaves that
+/// press to the control. Read once and only while fresh, because a control
+/// that keeps the press to itself leaves its reading behind.
+static CONTROL_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
+/// How long a control's press stands between the card and a drag. Only the
+/// card's own listener for that same press should see it, which is the next
+/// thing GPUI calls.
+const CONTROL_PRESS_WINDOW: Duration = Duration::from_millis(100);
 /// Whether [`pump_drag`] already has a thread forcing frames.
 static PUMPING: AtomicBool = AtomicBool::new(false);
 /// A drag's frame interval where frames have to be forced, near 60 Hz.
@@ -117,11 +144,24 @@ fn drag() -> MutexGuard<'static, Option<Drag>> {
    DRAG.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Leaves a press on `div` to the control it holds: without this a panel set
+/// to drag anywhere moves under a slider's knob or a dropdown instead of
+/// letting it be used. Only while a panel is open, so a page in Settings
+/// draws the same controls with no listener of ours on them.
+pub fn leave_press_to_control(div: &mut RawDiv) {
+   if any() {
+      crate::modal::listen_mouse_down(div, std::ptr::null_mut(), &CONTROL_VTBL);
    }
 }
 
+/// Whether the press being dispatched now landed on a control first, which
+/// takes the reading with it so no later drag reads it again.
+fn control_pressed() -> bool {
+   CONTROL_PRESS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
+      .take()
+      .is_some_and(|at| at.elapsed() < CONTROL_PRESS_WINDOW)
 }
 
 /// How wide a floating panel's card is drawn.
@@ -170,6 +210,7 @@ pub struct Look {
    pub at:        (f32, f32),
    pub minimized: bool,
    pub chrome:    Chrome,
+   pub header:    Option<Arc<HeaderExtra>>,
    pub on_close:  Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -189,6 +230,7 @@ pub fn open(id: u64, owner: &str, spec: PageModalSpec, look: Look) {
       at: look.at,
       minimized: look.minimized,
       chrome: look.chrome,
+      header: look.header,
       on_close: look.on_close,
    });
    crate::modal::refresh_overlays();
@@ -207,10 +249,16 @@ pub fn update(id: u64, spec: PageModalSpec) -> bool {
    true
 }
 
+/// Replaces what `id` draws in its header, or clears it with None. False
+/// when it is already closed. This is how a plugin feeds a header new
+/// numbers: the card is rebuilt from it every frame, so a badge's count
+/// changes on the next one without the body being touched.
+pub fn set_header(id: u64, header: Option<Arc<HeaderExtra>>) -> bool {
    let mut panels = panels();
    let Some(panel) = panels.iter_mut().find(|panel| panel.id == id) else {
       return false;
    };
+   panel.header = header;
    drop(panels);
    crate::modal::refresh_overlays();
    true
@@ -441,6 +489,9 @@ fn begin_drag(panel: u64) {
    if crate::slider::sliding() {
       return;
    }
+   // So does one of Discord's own controls, which took this press on its way
+   // up to the card.
+   if control_pressed() {
       return;
    }
    phoenix_ui_desktop::note_press();
@@ -504,6 +555,7 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             at:        clamp(panel.at, held_width(panel)),
             minimized: panel.minimized,
             chrome:    panel.chrome,
+            header:    panel.header.clone(),
          }
       })
       .collect();
@@ -621,6 +673,9 @@ unsafe fn panel_card(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Op
    }
    let muted = crate::mana_theme::color_to_argb(pal.text_muted);
    let title = crate::mana_theme::color_to_hsla(pal.text, None);
+   // SAFETY: the render's live window and app, as supplied by the caller.
+   let head = unsafe { header(panel, &spec.title, muted, title, window, app) }?;
+   card = gpui::push_div(card, head);
    if !minimized {
       let page = crate::modal::page_outside_modal(id);
       // SAFETY: the render's live window and app, as supplied by the caller.
@@ -642,10 +697,21 @@ unsafe fn panel_card(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Op
    Some(card)
 }
 
+/// The title row: the name on the left, then the plugin's own nodes,
+/// minimize and close. The row itself starts a drag, so a press on the title
+/// bar moves the panel.
 ///
 /// # Safety
 ///
 /// Called during a GPUI render with its live `window` and `app` pointers.
+unsafe fn header(
+   panel: &Drawn,
+   title: &str,
+   muted: u32,
+   title_color: [f32; 4],
+   window: *mut c_void,
+   app: *mut c_void,
+) -> Option<RawDiv> {
    let id = panel.id;
    let mut row = gpui::h_row(12.0, true)?;
    gpui::style_div(&mut row, |s| s.set(s.at.align_items, ALIGN_CENTER));
@@ -653,6 +719,15 @@ unsafe fn panel_card(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Op
    row = gpui::push_div(row, heading);
    let mut controls = gpui::h_row(4.0, false)?;
    gpui::style_div(&mut controls, |s| s.set(s.at.align_items, ALIGN_CENTER));
+   // Before the collapse and close controls, where an old client drew a
+   // channel's unread count. Nodes this build cannot draw come back as
+   // nothing, which leaves the controls alone rather than dropping the card.
+   if let Some(extra) = &panel.header {
+      // SAFETY: the render's live window and app, as the caller gives them.
+      let drawn =
+         unsafe { crate::modal::draw_page_nodes(&extra.root, id, &extra.on_event, window, app) };
+      if let Some(div) = drawn {
+         controls = gpui::push_div(controls, div);
       }
    }
    if panel.chrome.minimizable {
@@ -706,6 +781,7 @@ macro_rules! press_vtbl {
    };
 }
 
+press_vtbl!(CONTROL_VTBL, control_press);
 press_vtbl!(RAISE_VTBL, raise_press);
 press_vtbl!(DRAG_VTBL, drag_press);
 press_vtbl!(CLOSE_VTBL, close_press);
@@ -713,6 +789,10 @@ press_vtbl!(MINIMIZE_VTBL, minimize_press);
 
 const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 
+/// A press that landed on a control, which the card above it then leaves
+/// alone. Rust ABI like the `Fn::call` slot it fills, as `drag_press` is.
+unsafe fn control_press(
+   _data: *const u8,
    _event: *mut u8,
    phase: u8,
    hitbox: *const c_void,
@@ -721,6 +801,7 @@ const unsafe extern "C" fn noop_drop(_data: *mut u8) {}
 ) {
    let _ = std::panic::catch_unwind(|| {
       if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
+         *CONTROL_PRESS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
       }
    });
 }

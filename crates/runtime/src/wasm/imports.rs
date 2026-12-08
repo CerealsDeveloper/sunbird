@@ -2640,8 +2640,10 @@ impl ui::Host for Guest {
       &mut self,
       panel: ui::FloatingPanel,
       root: Resource<Node>,
+      header: Option<Resource<Node>>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let look = panel_look(&panel);
+      self.show_panel(panel.title, &root, header.as_ref(), look)
    }
 
    fn set_floating_panel(

@@ -19,9 +19,16 @@ use std::{
 };
 
 use phoenix_runtime::{
+   Align,
+   ButtonStyle,
    ChoiceSpec,
    IconSpec,
    MenuTarget,
+   PageEvent,
+   PageKind,
+   PageNode,
+   Space,
+   TextStyle,
    arguments::Input,
    discord::RequestAction,
    js::{
@@ -1162,6 +1169,8 @@ enum Control {
    Slide(f32, f32),
    Toggled(bool),
    Typed(String),
+   /// The `value` of the option picked in a select.
+   Picked(String),
 }
 
 /// Runs the handler of the section at `owner` and `section`.
@@ -1181,6 +1190,7 @@ fn invoke_page_control(owner: u64, section: usize, control: Control) {
          Control::Slide(low, high) => handler.call::<_, Value<'_>>((low, high)),
          Control::Toggled(on) => handler.call::<_, Value<'_>>((on,)),
          Control::Typed(text) => handler.call::<_, Value<'_>>((text,)),
+         Control::Picked(value) => handler.call::<_, Value<'_>>((value,)),
       };
       if let Err(err) = called.catch(&ctx) {
          log::error!("[{plugin}] page section handler: {err}");
@@ -1188,56 +1198,146 @@ fn invoke_page_control(owner: u64, section: usize, control: Control) {
    });
 }
 
+/// Holds what a panel's header items press, replacing whatever the panel's
+/// last header left. A header is handed over whole, so nothing piles up.
+fn register_header<'js>(
    ctx: &Ctx<'js>,
    owner: u64,
    plugin: &str,
+   presses: Vec<(usize, Function<'js>)>,
 ) {
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return;
    };
+   let mut held = registry.panel_headers.borrow_mut();
    held.retain(|(pid, _), _| *pid != owner);
+   for (at, func) in presses {
       held.insert((owner, at), (plugin.to_owned(), func));
    }
 }
 
+/// Runs what the header item at `at` of panel `owner` presses.
+fn invoke_header_press(owner: u64, at: usize) {
    let Some(engine) = phoenix_runtime::engine() else {
       return;
    };
    engine.with(|ctx| {
       let Some((plugin, handler)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
+         let map = registry.panel_headers.borrow();
+         let (plugin, func) = map.get(&(owner, at))?;
          Some((plugin.clone(), func.clone()))
       }) else {
          return;
       };
+      if let Err(err) = handler.call::<_, Value<'_>>(()).catch(&ctx) {
+         log::error!("[{plugin}] floating panel header: {err}");
       }
    });
 }
 
+/// A panel's `header`: what the plugin draws beside the collapse and close
+/// controls, as the nodes a page is built from, so the renderer that draws a
+/// badge or a button in a body draws these too. The handlers come back by
+/// place in the row, for the caller to register once it owns them.
+fn panel_header<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
    options: &Object<'js>,
+   // The panel the items belong to, which keys their handlers.
    owner: u64,
+   presses: &mut Vec<(usize, Function<'js>)>,
+) -> rquickjs::Result<Option<Arc<crate::floating_panels::HeaderExtra>>> {
+   let Some(items) = options.get::<_, Option<Array<'js>>>("header")? else {
+      return Ok(None);
    };
+   header_items(ctx, plugin, &items, owner, presses)
 }
 
+/// The items themselves, which `setHeader` is handed without an options
+/// object around them.
+fn header_items<'js>(
    ctx: &Ctx<'js>,
    plugin: &str,
+   items: &Array<'js>,
    owner: u64,
+   presses: &mut Vec<(usize, Function<'js>)>,
+) -> rquickjs::Result<Option<Arc<crate::floating_panels::HeaderExtra>>> {
+   let mut children: Vec<PageNode> = Vec::new();
+   for entry in items.iter::<Object<'js>>() {
+      let Ok(item) = entry else {
+         continue;
       };
+      // Its place in the row is its key, so a press names it without an id
+      // of its own and a header handed over again replaces the lot.
+      let at = children.len();
+      let kind = match item
+         .get::<_, Option<String>>("type")?
+         .unwrap_or_default()
+         .as_str()
+      {
+         "badge" => {
+            PageKind::Badge {
+               text:  item.get::<_, Option<String>>("text")?.unwrap_or_default(),
+               color: item.get::<_, Option<u32>>("color")?,
             }
          },
+         "button" => {
+            if let Some(func) = item.get::<_, Option<Function<'js>>>("onPress")? {
+               presses.push((at, func));
             }
+            PageKind::Button {
+               label:    item.get::<_, Option<String>>("label")?.unwrap_or_default(),
+               icon:     checked_icon(ctx, plugin, item.get::<_, Option<String>>("icon")?)?
+                  .map(IconSpec::Mana),
+               style:    match item.get::<_, Option<String>>("style")?.as_deref() {
+                  Some("primary") => ButtonStyle::Primary,
+                  Some("danger") => ButtonStyle::Danger,
+                  _ => ButtonStyle::Secondary,
+               },
+               active:   false,
+               disabled: item.get::<_, Option<bool>>("disabled")?.unwrap_or(false),
             }
          },
+         "text" => {
+            PageKind::Text {
+               text:  item.get::<_, Option<String>>("text")?.unwrap_or_default(),
+               style: if item.get::<_, Option<bool>>("muted")?.unwrap_or(true) {
+                  TextStyle::Muted
                } else {
+                  TextStyle::Label
+               },
+               color: item.get::<_, Option<u32>>("color")?,
             }
          },
+         _ => continue,
       };
+      children.push(PageNode {
+         key: u32::try_from(at).unwrap_or(u32::MAX),
+         kind,
+         children: Vec::new(),
+      });
    }
+   if children.is_empty() {
+      return Ok(None);
    }
+   Ok(Some(Arc::new(crate::floating_panels::HeaderExtra {
+      root:     PageNode {
+         // The row itself is pressed by nothing, and no item ever reaches
+         // this key: a header of that many items would not fit a screen.
+         key: u32::MAX,
+         kind: PageKind::Row {
+            gap:   Space::Sm,
+            align: Align::Center,
+            wrap:  false,
          },
+         children,
       },
+      on_event: Arc::new(move |event| {
+         if let PageEvent::Pressed(key) = event {
+            invoke_header_press(owner, key as usize);
          }
+      }),
+   })))
 }
 
 /// A track's own units, which the host knows nothing of: it draws and drags
@@ -1454,11 +1554,56 @@ fn page_sections<'js>(
                   }),
                });
             },
+            "select" => {
                let at = sections.len();
+               if let Some(func) = sec.get::<_, Option<Function<'js>>>("onChange")? {
                   new_controls.push((at, func));
                }
+               let id = format!("sunbird-page-{owner}-{at}");
+               let picked = sec.get::<_, Option<String>>("value")?;
+               // What the picker reads: the chosen option, or the first where
+               // the plugin named none of them.
+               let mut shown = None;
+               let options = sec
+                  .get::<_, Option<Vec<Value<'js>>>>("options")?
+                  .unwrap_or_default()
+                  .into_iter()
+                  .filter_map(|option| {
+                     let (label, value) = if let Some(text) = option.as_string() {
+                        let text = text.to_string().ok()?;
+                        (text.clone(), text)
+                     } else {
+                        let option = option.as_object()?;
+                        let value = option.get::<_, Option<String>>("value").ok().flatten()?;
+                        let label = option
+                           .get::<_, Option<String>>("label")
+                           .ok()
+                           .flatten()
+                           .unwrap_or_else(|| value.clone());
+                        (label, value)
                      };
+                     let chosen = picked.as_deref() == Some(value.as_str());
+                     if chosen || shown.is_none() {
+                        shown = Some(label.clone());
+                     }
+                     let press: modal::OnPress = Arc::new(move || {
+                        modal::close_page_select();
+                        invoke_page_control(owner, at, Control::Picked(value.clone()));
+                     });
+                     Some((label, chosen, press))
+                  })
+                  .collect();
+               // `open` is for the menu drawn where the build has no select of
+               // Discord's, which holds its own open.
+               sections.push(ModalSection::Select {
+                  id: id.clone(),
+                  label: sec_title.unwrap_or_default(),
                   description: sec.get::<_, Option<String>>("description")?,
+                  chosen: shown.unwrap_or_default(),
+                  open: false,
+                  checks: false,
+                  toggle: Arc::new(move || modal::toggle_page_select(&id)),
+                  options,
                });
             },
             "slider" | "range" => {
@@ -1586,13 +1731,16 @@ fn open_floating_panel<'js>(
       options.get::<_, Option<f32>>("y")?.unwrap_or(80.0),
    );
    let minimized = options.get::<_, Option<bool>>("minimized")?.unwrap_or(false);
+   let mut header_presses = Vec::new();
    let look = crate::floating_panels::Look {
       at,
       minimized,
       chrome: panel_chrome(options, PANEL_DEFAULTS)?,
+      header: panel_header(ctx, plugin, options, panel_id, &mut header_presses)?,
       // A JS panel's `onClose` is kept with its other handlers instead.
       on_close: None,
    };
+   register_header(ctx, panel_id, plugin, header_presses);
    let handlers = PanelHandlers {
       plugin:      plugin.to_owned(),
       on_close:    options.get::<_, Option<Function<'js>>>("onClose")?,
@@ -1675,9 +1823,22 @@ fn panel_handle<'js>(
          },
       )?,
    )?;
+   let header_owner = plugin.to_owned();
    obj.set(
+      "setHeader",
       Function::new(
          ctx.clone(),
+         move |ctx: Ctx<'js>, items: Opt<Array<'js>>| -> rquickjs::Result<bool> {
+            // The items alone, so feeding a badge a new number costs the
+            // plugin nothing but the row it draws, and nothing else about
+            // the panel is touched. Without them the header goes away.
+            let mut presses = Vec::new();
+            let header = match items.0 {
+               Some(items) => header_items(&ctx, &header_owner, &items, panel_id, &mut presses)?,
+               None => None,
+            };
+            register_header(&ctx, panel_id, &header_owner, presses);
+            Ok(crate::floating_panels::set_header(panel_id, header))
          },
       )?,
    )?;
@@ -1716,6 +1877,7 @@ fn forget_floating_panel<'js>(ctx: &Ctx<'js>, panel_id: u64) -> Option<PanelHand
       .borrow_mut()
       .retain(|(pid, _), _| *pid != panel_id);
    registry
+      .panel_headers
       .borrow_mut()
       .retain(|(pid, _), _| *pid != panel_id);
    // The borrow of the userdata ends with this function, so a callback is

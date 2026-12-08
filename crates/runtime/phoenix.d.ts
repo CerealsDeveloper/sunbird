@@ -1656,10 +1656,17 @@ declare namespace Phoenix {
         multiline?: boolean;
         onInput(text: string): void;
       }
+    /// Discord's own dropdown, the one a Sunbird setting of `type: "select"` draws. An
+    /// option is a value with a label of its own, or a string that is both. `value` names
+    /// the option to show; none of them shows the first. A build whose select the locators
+    /// miss draws a menu of the host's own instead. Desktop only.
     | {
+        type: "select";
         title: string;
         description?: string;
         value?: string;
+        options: (string | { label?: string; value: string })[];
+        onChange(value: string): void;
       }
     | (PageSlider & { type: "slider"; value: number; onSlide(value: number): void })
     | (PageSlider & {
@@ -1681,6 +1688,11 @@ declare namespace Phoenix {
     /// `showFloatingPanel` takes: a change applies to the open panel at once, with no
     /// reopening and no loss of where it sits. False once it is closed.
     update(options: { title?: string; sections: PageSection[] } & FloatingPanelChrome): boolean;
+    /// Replaces what it draws in its header, beside the collapse and close controls, or
+    /// clears it when called with nothing. This is the cheap way to feed a header new
+    /// numbers, a count badge's above all: it leaves the body and everything else about
+    /// the panel alone. False once the panel is closed.
+    setHeader(items?: PanelHeaderItem[] | null): boolean;
     /// Moves its top-left corner, in window points, kept far enough inside Discord's own
     /// window that a corner stays grabbable.
     move(x: number, y: number): boolean;
@@ -1689,11 +1701,38 @@ declare namespace Phoenix {
     close(): boolean;
   }
 
+  /// One thing a plugin draws in a floating panel's header, before the collapse and close
+  /// controls, the way old Discord clients drew a channel's unread count there. They are the
+  /// components a page's own sections draw, so they match the rest of the client.
+  type PanelHeaderItem =
     | {
+        type: "badge";
+        text: string;
+        /// 0xRRGGBB, Discord Blurple when left out.
+        color?: number;
       }
     | {
+        /// Drawn like the collapse and close controls beside it, a glyph or a short label
+        /// on the header's own line, rather than as one of Discord's buttons, which is
+        /// half again as tall as the header.
+        type: "button";
+        /// Short: a glyph like `"+"` reads better up there than a word.
+        label?: string;
+        /// A mana icon name, drawn in place of the label.
+        icon?: string;
+        /// What colours it: muted like the other controls, the accent, or red.
+        style?: "secondary" | "primary" | "danger";
+        disabled?: boolean;
+        onPress?(): void;
       }
     | {
+        type: "text";
+        text: string;
+        /// Dimmed like the header's own controls, which is the default.
+        muted?: boolean;
+        /// 0xRRGGBB.
+        color?: number;
+      };
 
   /// What a floating panel draws around its sections. Every one of these can be given to
   /// `showFloatingPanel` and later to the handle's `update`.
@@ -1878,12 +1917,16 @@ declare namespace Phoenix {
     /// Shows a floating panel over Discord's own window, drawn from the same sections as
     /// `openPage`, dragged by its header and minimized or closed from it. Desktop only, and a
     /// floating panel closes with the plugin that opened it. `x` and `y` are the window-relative points
+    /// of its top-left corner.
     showFloatingPanel(options: FloatingPanelChrome & {
       title?: string;
       sections: PageSection[];
       x?: number;
       y?: number;
       minimized?: boolean;
+      /// What its header draws beside the collapse and close controls. `update` leaves this
+      /// alone; `setHeader` is what changes it.
+      header?: PanelHeaderItem[];
       /// Runs when its own close control was pressed, not when the plugin closed it.
       onClose?(): void;
       /// Runs when a drag of it ends, with where it was left, so a plugin can reopen it there.
