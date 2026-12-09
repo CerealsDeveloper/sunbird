@@ -155,20 +155,36 @@ fn keep(names: &[&str], numbers: Vec<Option<u16>>) {
    let _ = TABLE.set(Table(numbers));
 }
 
-/// The path of the APK the app runs from, which ART keeps mapped.
+/// The path of the APK the app runs from, found through the mapping that
+/// holds this library's code (or under the folder an extracted copy sits in),
+/// since Play services' `base.apk` can be mapped ahead of it.
 #[cfg(target_os = "android")]
 pub fn base_apk() -> Result<String, LoadError> {
-   std::fs::read_to_string("/proc/self/maps")
-      .map_err(|source| {
-         LoadError::Io {
-            path: "/proc/self/maps".to_owned(),
-            source,
-         }
-      })?
-      .lines()
-      .filter_map(|line| line.split_whitespace().nth(5))
-      .find(|path| path.ends_with("/base.apk"))
-      .map(str::to_owned)
+   let here = base_apk as *const () as usize;
+   let maps = std::fs::read_to_string("/proc/self/maps").map_err(|source| {
+      LoadError::Io {
+         path: "/proc/self/maps".to_owned(),
+         source,
+      }
+   })?;
+   let own = maps.lines().find_map(|line| {
+      let mut fields = line.split_whitespace();
+      let (start, end) = fields.next()?.split_once('-')?;
+      let start = usize::from_str_radix(start, 16).ok()?;
+      let end = usize::from_str_radix(end, 16).ok()?;
+      if !(start..end).contains(&here) {
+         return None;
+      }
+      fields.nth(4)
+   });
+   let own = std::path::Path::new(own.ok_or(LoadError::NoApk)?);
+   if own.ends_with("base.apk") {
+      return Ok(own.display().to_string());
+   }
+   own.ancestors()
+      .map(|dir| dir.join("base.apk"))
+      .find(|apk| apk.is_file())
+      .map(|apk| apk.display().to_string())
       .ok_or(LoadError::NoApk)
 }
 
