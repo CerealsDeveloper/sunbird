@@ -925,6 +925,7 @@ impl ModalState {
       if settled {
          self.closing = None;
          self.transition = None;
+         flush_recycles();
          return None;
       }
       Some(RenderFrame {
@@ -1143,15 +1144,15 @@ static FREE_FIELDS: LazyLock<Mutex<Vec<(bool, RawEntity)>>> =
 /// never come back.
 ///
 /// `sections` numbers the boxes a plugin's own sections drew and `nodes`
-/// those a wasm page's tree drew, which a panel and a modal count
-/// differently. A page that drew neither kind passes None for it, since the
-/// two counters overlap and a key from the wrong space would hand away
-/// another page's live boxes.
-pub fn recycle_fields(sections: Option<u64>, nodes: Option<u64>) {
+/// every tree that drew some: a wasm page's body carries the page's own id
+/// and a panel's header the page it is drawn outside a modal as. A page
+/// that drew neither kind names neither, since the counters overlap and a
+/// key from the wrong space would hand away another page's live boxes.
+pub fn recycle_fields(sections: Option<u64>, nodes: &[u64]) {
    let prefixes: Vec<String> = sections
       .map(|page| format!("sunbird-page-{page}-"))
       .into_iter()
-      .chain(nodes.map(|page| format!("sunbird-tree-{page}-")))
+      .chain(nodes.iter().map(|page| format!("sunbird-tree-{page}-")))
       .collect();
    if prefixes.is_empty() {
       return;
@@ -1167,6 +1168,36 @@ pub fn recycle_fields(sections: Option<u64>, nodes: Option<u64>) {
    });
    drop(free);
    drop(fields);
+}
+
+/// Pages whose boxes and slider states are freed once their modal has
+/// finished fading, as [`recycle_page_later`] takes them.
+static PENDING_RECYCLE: Mutex<Vec<(Option<u64>, Vec<u64>)>> = Mutex::new(Vec::new());
+
+/// Frees a closed page's boxes and slider states once its modal is gone.
+/// The closing frames keep drawing it, and a box drawn after its key was
+/// freed would be entered again with nothing left to free it, so a page
+/// that fades waits. A panel has no transition and frees them at once.
+pub fn recycle_page_later(sections: Option<u64>, nodes: &[u64]) {
+   PENDING_RECYCLE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .push((sections, nodes.to_vec()));
+}
+
+/// Runs on the frame that ends a close, where nothing draws the page again.
+fn flush_recycles() {
+   let pending = std::mem::take(
+      &mut *PENDING_RECYCLE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner),
+   );
+   for (sections, nodes) in pending {
+      recycle_fields(sections, &nodes);
+      for page in nodes {
+         recycle_sliders(page);
+      }
+   }
 }
 
 /// A page slider's `Entity<SliderState>`, the range and value the plugin
