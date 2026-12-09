@@ -322,7 +322,6 @@ fn start(index: usize) {
    let Some(at) = travel(layout, bar).filter(|at| at.overflow > WORTH_IT) else {
       return;
    };
-   phoenix_ui_desktop::note_press();
    let Some(pointer) = phoenix_ui_desktop::pointer() else {
       return;
    };

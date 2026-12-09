@@ -65,7 +65,6 @@ mod notices;
 mod observers;
 mod onboarding;
 mod os;
-mod pointer_track;
 mod reactions;
 mod ready;
 mod recovery;
@@ -100,6 +99,7 @@ mod user_panel;
 mod version_info;
 mod views;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
+mod window_track;
 
 use std::{
    collections::HashMap,
@@ -517,7 +517,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    if X86_CODE {
       selectable::install(&ix);
       edge_scroll::install(&ix);
-      pointer_track::install(&ix);
+      window_track::install(&ix);
       scrollbar::install(&ix);
    }
    let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
@@ -584,7 +584,12 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("window_frames", || frames::install(&ix));
    feature("os_redraw", || Os::install(&image, &ix));
    #[cfg(target_os = "linux")]
-   feature("shortcuts", shortcuts::linux::install);
+   feature("shortcuts", || {
+      // The same Wayland and XCB hooks answer the pointer, which GPUI keeps
+      // where no locator reaches and this OS answers nowhere else.
+      phoenix_ui_desktop::set_pointer_source(shortcuts::linux::pointer_now);
+      shortcuts::linux::install();
+   });
    let walked = located::get("registry::gateway", || {
       GatewayRegistry::locate(&image)
          .map(|walked| walked.entries().to_vec())

@@ -139,7 +139,6 @@ pub fn add_grab(grab: Grab) -> usize {
 
 /// Starts a drag from the thumb at `index`, as its press listener saw it.
 pub fn start(index: usize) {
-   phoenix_ui_desktop::note_press();
    let Some(pointer) = phoenix_ui_desktop::pointer() else {
       return;
    };
@@ -207,9 +206,17 @@ pub fn step() -> bool {
       }
       return false;
    }
-   // Without a pointer reader on this OS a thumb cannot be dragged at all.
+   // A pointer that answers nothing finishes the drag on the value the thumb
+   // last held: on Linux the reader goes quiet while the pointer is outside
+   // Discord's window, and a system with no reader never starts a drag. The
+   // value is not recomputed, since every step reads the grab's own start and
+   // a missing pointer would snap the thumb back to it.
    let Some(pointer) = phoenix_ui_desktop::pointer() else {
-      *guard = None;
+      live.done = Some(Instant::now());
+      let (report, at) = (Arc::clone(&live.grab.on_slide), live.at);
+      live.sent = at;
+      drop(guard);
+      crate::modal::page_work(move || report(at.0, at.1));
       return false;
    };
    let moved = (pointer.x - live.from) / live.grab.span.max(1.0);

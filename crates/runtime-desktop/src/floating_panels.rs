@@ -518,13 +518,12 @@ fn step_drag() -> bool {
    let Some(live) = drag.as_ref() else {
       return false;
    };
-   // Without a pointer reader on this OS a panel cannot be dragged at all,
-   // so the drag ends rather than sticking to the cursor invisibly.
-   let Some(pointer) = phoenix_ui_desktop::pointer() else {
-      *drag = None;
-      return false;
-   };
-   if !pointer.primary_down {
+   // A released button ends the drag, and so does a pointer that answers
+   // nothing: on Linux the reader goes quiet while the pointer is outside
+   // Discord's window, and a system with no reader never starts a drag. Both
+   // end it where the panel is rather than leaving one live to re-grab the
+   // card when the pointer comes back.
+   let Some(pointer) = phoenix_ui_desktop::pointer().filter(|at| at.primary_down) else {
       let panel = live.panel;
       *drag = None;
       drop(drag);
@@ -536,7 +535,7 @@ fn step_drag() -> bool {
          crate::modal::page_work(move || crate::js::ui::moved_floating_panel(panel, x, y));
       }
       return false;
-   }
+   };
    let to = (
       live.from.0 + pointer.x - live.grab.0,
       live.from.1 + pointer.y - live.grab.1,
@@ -613,7 +612,6 @@ fn begin_drag(panel: u64) {
    if control_pressed() {
       return;
    }
-   phoenix_ui_desktop::note_press();
    let Some(pointer) = phoenix_ui_desktop::pointer() else {
       return;
    };
@@ -698,11 +696,9 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       s.set(s.at.position, POSITION_ABSOLUTE);
       s.lengths(&s.at.inset, gpui_px(0.0));
    });
-   // A mouse-move listener takes no press. This one spans the window, so it
-   // hears moves the cards below it never see, and its own bounds are the
-   // window every panel is held inside.
-   crate::pointer_track::track(&mut stack);
-   crate::pointer_track::track_window(&mut stack);
+   // A mouse-move listener takes no press, and this one spans the window, so
+   // its own bounds are the window every panel is held inside.
+   crate::window_track::track(&mut stack);
    for panel in drawn {
       // Its actions are registered again below, in the order they were, so
       // a press from the frame before still runs its own.

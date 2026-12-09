@@ -5551,10 +5551,9 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       s.set(s.at.justify_content, ALIGN_CENTER);
       s.solid_background([0.0, 0.0, 0.0, 0.68 * alpha]);
    });
-   // On Linux the pointer is only what a GPUI mouse move noted, and a page
-   // opens with no panel container to note it, so the scrim does.
-   crate::pointer_track::track(&mut scrim);
-   crate::pointer_track::track_window(&mut scrim);
+   // On Linux Discord's window is only what a GPUI mouse move measured, and a
+   // page opens with no panel container to measure it, so the scrim does.
+   crate::window_track::track(&mut scrim);
    let mut card = gpui::raw_div()?;
    // Keep ScaleFade mounted at progress 1.0 once settled so layout does not shift.
    let mut wrapped = match wrap_scale_fade(modal_any, progress, instance_id) {
