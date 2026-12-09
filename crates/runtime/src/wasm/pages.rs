@@ -227,14 +227,22 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
          }
       },
       Made::Range(range) => {
-         // The platform keeps the user's drag, as a slider's does.
-         let low = range.low.clamp(range.min, range.max);
+         // What the drag last reported, until `update-range` replaces it,
+         // the way a select keeps what was picked: the platform holds a
+         // drag only for the moment after it ends.
+         let (low, high) = data
+            .typed
+            .as_deref()
+            .and_then(|pair| pair.split_once(','))
+            .and_then(|(low, high)| Some((low.parse().ok()?, high.parse().ok()?)))
+            .unwrap_or((range.low, range.high));
+         let low = low.clamp(range.min, range.max);
          PageKind::Range {
             min:  range.min,
             max:  range.max,
             step: range.step,
             low,
-            high: range.high.clamp(low, range.max),
+            high: high.clamp(low, range.max),
          }
       },
       Made::Progress(progress) => {

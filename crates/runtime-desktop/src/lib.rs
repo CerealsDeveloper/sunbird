@@ -231,23 +231,30 @@ fn page_header(id: u64, page: &PageSpec) -> Option<Arc<floating_panels::HeaderEx
 }
 
 /// Wasm page `id` as a modal page holding its tree.
-fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+/// `footer` for a page drawn as a modal, which has one. A floating panel
+/// draws its body alone, so its last button stays in the tree rather than
+/// being promoted into a footer nothing draws.
+fn page_modal(id: u64, page: &PageSpec, footer: bool) -> modal::PageModalSpec {
    let mut root = page.root.clone();
    let mut sections = Vec::with_capacity(3);
    // A page's last child, when it is a primary button, is its main action:
    // drawn in the footer as Discord's dialogs do, and run by Enter. A dialog
    // has a footer of its own.
-   let main = root.children.last().filter(|_| page.dialog.is_none()).and_then(|last| {
-      match &last.kind {
-         PageKind::Button {
-            label,
-            style: ButtonStyle::Primary,
-            disabled: false,
-            ..
-         } => Some((last.key, label.clone())),
-         _ => None,
-      }
-   });
+   let main = root
+      .children
+      .last()
+      .filter(|_| footer && page.dialog.is_none())
+      .and_then(|last| {
+         match &last.kind {
+            PageKind::Button {
+               label,
+               style: ButtonStyle::Primary,
+               disabled: false,
+               ..
+            } => Some((last.key, label.clone())),
+            _ => None,
+         }
+      });
    if let Some((key, label)) = main {
       root.children.pop();
       sections.push(modal::ModalSection::Footer(vec![modal::ModalButton {
@@ -1031,7 +1038,7 @@ impl Platform for Desktop {
          // A wasm plugin's panels close with its page resources, not by
          // owner, and no plugin is named the empty string.
          "",
-         page_modal(id, page),
+         page_modal(id, page, false),
          floating_panels::Look {
             at:        look.at.unwrap_or((24.0, 80.0)),
             minimized: look.minimized,
@@ -1064,9 +1071,10 @@ impl Platform for Desktop {
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
          modal::recycle_sliders(id);
+         modal::recycle_fields(id);
          phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed);
       });
-      let shown = modal::open_page_closing(page_modal(id, page), Some(dismissed));
+      let shown = modal::open_page_closing(page_modal(id, page, true), Some(dismissed));
       PAGES
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
@@ -1075,7 +1083,7 @@ impl Platform for Desktop {
    }
 
    fn update_page(&self, id: u64, page: &PageSpec) {
-      if floating_panels::update(id, page_modal(id, page)) {
+      if floating_panels::holds(id) && floating_panels::update(id, page_modal(id, page, false)) {
          // A panel's header is its own tree, so it is replaced beside the
          // body rather than being part of it: this is what a badge's new
          // number rides in.
@@ -1088,7 +1096,7 @@ impl Platform for Desktop {
          .get(&id)
          .copied();
       if let Some(shown) = shown {
-         modal::replace_page(shown, page_modal(id, page));
+         modal::replace_page(shown, page_modal(id, page, true));
       }
    }
 
@@ -1104,6 +1112,7 @@ impl Platform for Desktop {
          modal::close_page(shown);
       }
       modal::recycle_sliders(id);
+      modal::recycle_fields(id);
    }
 
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {

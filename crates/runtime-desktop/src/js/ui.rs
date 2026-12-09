@@ -86,6 +86,7 @@ use crate::{
    },
    icons,
    js::{
+      ControlKind,
       Desktop,
       PanelHandlers,
       commands::{
@@ -1157,6 +1158,17 @@ enum Control {
    Picked(String),
 }
 
+impl Control {
+   const fn kind(&self) -> ControlKind {
+      match self {
+         Self::Slide(..) => ControlKind::Track,
+         Self::Toggled(_) => ControlKind::Toggle,
+         Self::Typed(_) => ControlKind::Text,
+         Self::Picked(_) => ControlKind::Pick,
+      }
+   }
+}
+
 /// Runs the handler of the section at `owner` and `section`.
 fn invoke_page_control(owner: u64, section: usize, control: Control) {
    let Some(engine) = phoenix_runtime::engine() else {
@@ -1165,8 +1177,11 @@ fn invoke_page_control(owner: u64, section: usize, control: Control) {
    engine.with(|ctx| {
       let Some((plugin, handler)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
          let map = registry.page_controls.borrow();
-         let (plugin, func) = map.get(&(owner, section))?;
-         Some((plugin.clone(), func.clone()))
+         let (plugin, kind, func) = map.get(&(owner, section))?;
+         // A redraw can put another kind of section in this place while a
+         // drag or a keystroke is in flight, and its handler takes other
+         // arguments, so the report is dropped rather than misread.
+         (*kind == control.kind()).then(|| (plugin.clone(), func.clone()))
       }) else {
          return;
       };
@@ -1347,7 +1362,7 @@ fn register_sections<'js>(
    owner: u64,
    plugin: &str,
    buttons: Vec<(u64, Function<'js>)>,
-   controls: Vec<(usize, Function<'js>)>,
+   controls: Vec<(usize, ControlKind, Function<'js>)>,
 ) {
    let Some(registry) = ctx.userdata::<Desktop<'js>>() else {
       return;
@@ -1360,8 +1375,8 @@ fn register_sections<'js>(
    drop(map);
    let mut held = registry.page_controls.borrow_mut();
    held.retain(|(pid, _), _| *pid != owner);
-   for (at, func) in controls {
-      held.insert((owner, at), (plugin.to_owned(), func));
+   for (at, kind, func) in controls {
+      held.insert((owner, at), (plugin.to_owned(), kind, func));
    }
 }
 
@@ -1378,7 +1393,7 @@ fn page_sections<'js>(
    // handlers of the sections in it.
    owner: u64,
    new_buttons: &mut Vec<(u64, Function<'js>)>,
-   new_controls: &mut Vec<(usize, Function<'js>)>,
+   new_controls: &mut Vec<(usize, ControlKind, Function<'js>)>,
    // Where each section sits and how wide it may grow, filled in step with
    // the sections so the renderer can read it by index.
    new_frames: &mut Vec<SectionFrame>,
@@ -1471,7 +1486,7 @@ fn page_sections<'js>(
             "switch" => {
                let at = sections.len();
                if let Some(func) = sec.get::<_, Option<Function<'js>>>("onToggle")? {
-                  new_controls.push((at, func));
+                  new_controls.push((at, ControlKind::Toggle, func));
                }
                sections.push(ModalSection::Switch {
                   id:          format!("sunbird-page-{owner}-{at}"),
@@ -1486,7 +1501,7 @@ fn page_sections<'js>(
             "field" => {
                let at = sections.len();
                if let Some(func) = sec.get::<_, Option<Function<'js>>>("onInput")? {
-                  new_controls.push((at, func));
+                  new_controls.push((at, ControlKind::Text, func));
                }
                sections.push(ModalSection::Field {
                   id:          format!("sunbird-page-{owner}-{at}"),
@@ -1502,7 +1517,7 @@ fn page_sections<'js>(
             "select" => {
                let at = sections.len();
                if let Some(func) = sec.get::<_, Option<Function<'js>>>("onChange")? {
-                  new_controls.push((at, func));
+                  new_controls.push((at, ControlKind::Pick, func));
                }
                let id = format!("sunbird-page-{owner}-{at}");
                let picked = sec.get::<_, Option<String>>("value")?;
@@ -1556,7 +1571,7 @@ fn page_sections<'js>(
                let readout = sec.get::<_, Option<String>>("readout")?;
                let at = sections.len();
                if let Some(func) = sec.get::<_, Option<Function<'js>>>("onSlide")? {
-                  new_controls.push((at, func));
+                  new_controls.push((at, ControlKind::Track, func));
                }
                let snap: crate::slider::Snap = Arc::new(move |at| scale.snapped(at));
                if kind == "slider" {
@@ -1671,6 +1686,11 @@ fn open_floating_panel<'js>(
    let title = options
       .get::<_, Option<String>>("title")?
       .unwrap_or_else(|| "Sunbird".to_owned());
+   // A promise job of an unloaded plugin can still get here, and nothing
+   // would close the panel it drew. Its handle answers as a closed panel's.
+   if granted(ctx, plugin).is_none() {
+      return panel_handle(ctx, panel_id, plugin, title);
+   }
    let at = (
       options.get::<_, Option<f32>>("x")?.unwrap_or(24.0),
       options.get::<_, Option<f32>>("y")?.unwrap_or(80.0),
@@ -1685,7 +1705,6 @@ fn open_floating_panel<'js>(
       // A JS panel's `onClose` is kept with its other handlers instead.
       on_close: None,
    };
-   register_header(ctx, panel_id, plugin, header_presses);
    let handlers = PanelHandlers {
       plugin:      plugin.to_owned(),
       on_close:    options.get::<_, Option<Function<'js>>>("onClose")?,
@@ -1704,6 +1723,9 @@ fn open_floating_panel<'js>(
       &mut new_controls,
       &mut frames,
    )?;
+   // After the last read that could throw: a panel that never opened has no
+   // handle to take its callbacks off again.
+   register_header(ctx, panel_id, plugin, header_presses);
    register_sections(ctx, panel_id, plugin, new_buttons, new_controls);
    if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
       registry
@@ -1741,9 +1763,19 @@ fn panel_handle<'js>(
       Function::new(
          ctx.clone(),
          move |ctx: Ctx<'js>, options: Object<'js>| -> rquickjs::Result<bool> {
+            // Before anything is registered: a refresh of a panel that
+            // closed would leave its handlers behind until its plugin
+            // unloads.
+            let Some(was) = crate::floating_panels::chrome(panel_id) else {
+               return Ok(false);
+            };
             let title = options
                .get::<_, Option<String>>("title")?
                .unwrap_or_else(|| kept.clone());
+            // Every option is read before the panel's callbacks are
+            // replaced, so a getter of the plugin's that throws leaves the
+            // drawn panel with the handlers it was drawn with.
+            let chrome = panel_chrome(&options, was)?;
             let mut new_buttons = Vec::new();
             let mut new_controls = Vec::new();
             let mut frames = Vec::new();
@@ -1757,9 +1789,7 @@ fn panel_handle<'js>(
                &mut frames,
             )?;
             register_sections(&ctx, panel_id, &owner, new_buttons, new_controls);
-            if let Some(was) = crate::floating_panels::chrome(panel_id) {
-               crate::floating_panels::set_chrome(panel_id, panel_chrome(&options, was)?);
-            }
+            crate::floating_panels::set_chrome(panel_id, chrome);
             Ok(crate::floating_panels::update(panel_id, PageModalSpec {
                title,
                sections,
@@ -1777,6 +1807,9 @@ fn panel_handle<'js>(
             // The items alone, so feeding a badge a new number costs the
             // plugin nothing but the row it draws, and nothing else about
             // the panel is touched. Without them the header goes away.
+            if !crate::floating_panels::holds(panel_id) {
+               return Ok(false);
+            }
             let mut presses = Vec::new();
             let header = match items.0 {
                Some(items) => header_items(&ctx, &header_owner, &items, panel_id, &mut presses)?,

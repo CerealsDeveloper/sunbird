@@ -83,12 +83,15 @@ fn bars() -> MutexGuard<'static, Bars> {
    BARS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The thumb a press took: its bar, and how far down the thumb it took hold,
-/// so the box follows the pointer rather than jumping under it.
+/// The thumb a press took: its bar, where the pointer was, and where the
+/// thumb's top sat then, so the box follows how far the pointer travelled
+/// rather than jumping under it. The pointer is the OS one, in its own
+/// coordinates, so only its travel means anything against a GPUI layout.
 #[derive(Clone, Copy)]
 struct Drag {
-   bar:  usize,
-   grab: f32,
+   bar:   usize,
+   from:  f32,
+   thumb: f32,
 }
 
 static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
@@ -97,10 +100,14 @@ fn drag() -> MutexGuard<'static, Option<Drag>> {
    DRAG.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether a thumb is held, for the pump that keeps frames coming.
+pub fn dragging() -> bool {
+   drag().is_some()
+}
+
 /// What the last frame measured of a box, in the points GPUI lays out in.
 #[derive(Clone, Copy)]
 struct Travel {
-   top:      f32,
    viewport: f32,
    /// How far its content runs past that.
    overflow: f32,
@@ -138,7 +145,6 @@ fn travel(layout: ScrollHandle, bar: &Bar) -> Option<Travel> {
       )
    };
    (bounds[3] > 0.0).then_some(Travel {
-      top:      bounds[1],
       viewport: bounds[3],
       overflow: overflow.max(0.0),
       scrolled: point[1],
@@ -155,6 +161,28 @@ fn thumb_at(at: Travel) -> (f32, f32) {
       .min(at.viewport);
    let progress = (-at.scrolled / at.overflow).clamp(0.0, 1.0);
    (height, progress * (at.viewport - height).max(0.0))
+}
+
+/// Scrolls the box with element id `id` back to its top and drops a drag on
+/// its thumb, for a caller handing the id to another box: GPUI keeps one
+/// scroll handle per element id, so the offset would carry over.
+pub fn rewind(id: &str) {
+   let Some(&layout) = LAYOUT.get() else {
+      return;
+   };
+   let held = bars();
+   let found = held.by_id.get(id).copied();
+   let bar = found.and_then(|index| held.all.get(index).copied());
+   drop(held);
+   let Some(bar) = bar else {
+      return;
+   };
+   drag().take_if(|live| Some(live.bar) == found);
+   // SAFETY: `set_offset` takes the address of a `ScrollHandle`, here our
+   // copy of its `Rc` pointer; the offset cell is free between frames.
+   unsafe {
+      std::mem::transmute::<usize, SetOffsetFn>(layout.set_offset)(&raw const bar.handle, 0.0, 0.0);
+   }
 }
 
 /// Tracks `div`, a box with element id `id` that scrolls, and draws a bar
@@ -273,10 +301,11 @@ fn start(index: usize) {
    let Some(pointer) = phoenix_ui_desktop::pointer() else {
       return;
    };
-   let (height, top) = thumb_at(at);
+   let (_, top) = thumb_at(at);
    *drag() = Some(Drag {
-      bar:  index,
-      grab: (pointer.y - at.top - top).clamp(0.0, height),
+      bar:   index,
+      from:  pointer.y,
+      thumb: top,
    });
    crate::floating_panels::cancel_drag();
    crate::modal::refresh_overlays();
@@ -310,7 +339,7 @@ pub fn step() -> bool {
    if room <= 0.0 {
       return true;
    }
-   let progress = ((pointer.y - live.grab - at.top) / room).clamp(0.0, 1.0);
+   let progress = ((live.thumb + pointer.y - live.from) / room).clamp(0.0, 1.0);
    // SAFETY: `set_offset` takes the address of a `ScrollHandle`, here our
    // copy of its `Rc` pointer; the offset cell is free between frames.
    unsafe {

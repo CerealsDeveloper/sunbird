@@ -54,6 +54,22 @@ pub struct PanelHandlers<'js> {
    pub on_minimize: Option<Function<'js>>,
 }
 
+/// Which kind of section a handler belongs to, so a report is only run by
+/// the handler of the kind that sent it: a plugin can put something else in
+/// a section's place while its drag or its keystroke is still in flight.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ControlKind {
+   /// A slider or a range, both of which report a pair.
+   Track,
+   Toggle,
+   Text,
+   Pick,
+}
+
+/// A page's or panel's section handler: whose plugin it is, which kind of
+/// section it belongs to, and the function itself.
+pub type PageControl<'js> = (String, ControlKind, Function<'js>);
+
 /// What plugins registered with the desktop UI, kept in the runtime's userdata
 /// next to the core's registry.
 #[derive(Default)]
@@ -76,7 +92,7 @@ pub struct Desktop<'js> {
    /// field, keyed by the page and the section's place in it. Not by a fresh
    /// id per redraw like the buttons: a drag or a keystroke holds one
    /// callback across the redraws it causes, so the key has to outlive them.
-   pub page_controls:    RefCell<HashMap<(u64, usize), (String, Function<'js>)>>,
+   pub page_controls:    RefCell<HashMap<(u64, usize), PageControl<'js>>>,
    /// What a floating panel's own header items press, keyed by the panel and
    /// the item's place in its header. Kept apart from `page_controls`
    /// because a header is replaced on its own, which is how a plugin feeds
@@ -194,7 +210,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    registry
       .page_controls
       .borrow_mut()
-      .retain(|_, (plugin, _)| plugin != name);
+      .retain(|_, (plugin, ..)| plugin != name);
    registry
       .panel_headers
       .borrow_mut()
