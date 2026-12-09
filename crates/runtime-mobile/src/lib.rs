@@ -276,6 +276,7 @@ impl Platform for Mobile {
          PageControl::Segmented
          | PageControl::Progress
          | PageControl::Slider
+         | PageControl::Range
          | PageControl::Badge => {
             Err(UiRefusal::NotOnThisPlatform)
          },

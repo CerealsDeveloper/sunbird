@@ -111,6 +111,7 @@ use crate::{
    server_tooltip,
    shortcuts,
    sidebar,
+   slider::Scale,
    spotify::{
       self,
       Tweak,
@@ -1340,57 +1341,18 @@ fn header_items<'js>(
    })))
 }
 
-/// A track's own units, which the host knows nothing of: it draws and drags
-/// in fractions from 0 to 1.
-#[derive(Clone, Copy)]
-struct Scale {
-   min:  f32,
-   max:  f32,
-   /// Zero leaves a value unsnapped.
-   step: f32,
-}
-
-impl Scale {
-   fn read(sec: &Object<'_>) -> rquickjs::Result<Self> {
-      // Whatever the plugin wrote: an infinity or a NaN reaching the bounds
-      // of `clamp` panics, and the panic would land on the page worker and
-      // take every later press with it.
-      let finite = |value: f32, instead: f32| if value.is_finite() { value } else { instead };
-      Ok(Self {
-         min:  finite(sec.get::<_, Option<f32>>("min")?.unwrap_or(0.0), 0.0),
-         max:  finite(sec.get::<_, Option<f32>>("max")?.unwrap_or(100.0), 100.0),
-         step: finite(sec.get::<_, Option<f32>>("step")?.unwrap_or(0.0), 0.0).max(0.0),
-      })
-   }
-
-   /// What the track spans, never zero: bounds a float cannot tell apart
-   /// would divide by zero however far apart they were written.
-   fn span(self) -> f32 {
-      let span = self.max - self.min;
-      if span == 0.0 { 1.0 } else { span }
-   }
-
-   fn to_fraction(self, value: f32) -> f32 {
-      ((value - self.min) / self.span()).clamp(0.0, 1.0)
-   }
-
-   fn to_value(self, fraction: f32) -> f32 {
-      let value = fraction.clamp(0.0, 1.0).mul_add(self.span(), self.min);
-      if self.step > 0.0 {
-         let steps = ((value - self.min) / self.step).round();
-         steps
-            .mul_add(self.step, self.min)
-            .clamp(self.min.min(self.max), self.max.max(self.min))
-      } else {
-         value
-      }
-   }
-
-   /// Where a thumb dragged to `fraction` is drawn: the value the track
-   /// reports for it, back in fractions.
-   fn snapped(self, fraction: f32) -> f32 {
-      self.to_fraction(self.to_value(fraction))
-   }
+/// A track's units as a section wrote them. The arithmetic itself is
+/// [`Scale`], which a wasm plugin's tree shares.
+fn read_scale(sec: &Object<'_>) -> rquickjs::Result<Scale> {
+   // Whatever the plugin wrote: an infinity or a NaN reaching the bounds of
+   // `clamp` panics, and the panic would land on the page worker and take
+   // every later press with it.
+   let finite = |value: f32, instead: f32| if value.is_finite() { value } else { instead };
+   Ok(Scale {
+      min:  finite(sec.get::<_, Option<f32>>("min")?.unwrap_or(0.0), 0.0),
+      max:  finite(sec.get::<_, Option<f32>>("max")?.unwrap_or(100.0), 100.0),
+      step: finite(sec.get::<_, Option<f32>>("step")?.unwrap_or(0.0), 0.0).max(0.0),
+   })
 }
 
 /// Registers the callbacks a fresh set of sections carries, dropping the set
@@ -1607,7 +1569,7 @@ fn page_sections<'js>(
                });
             },
             "slider" | "range" => {
-               let scale = Scale::read(&sec)?;
+               let scale = read_scale(&sec)?;
                let readout = sec.get::<_, Option<String>>("readout")?;
                let at = sections.len();
                if let Some(func) = sec.get::<_, Option<Function<'js>>>("onSlide")? {

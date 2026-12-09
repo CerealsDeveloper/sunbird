@@ -56,6 +56,7 @@ pub(crate) enum Made {
    Segmented(ui::Select),
    Progress(ui::Progress),
    Slider(ui::Slider),
+   Range(ui::Range),
    Radio(ui::Select),
    Checkbox(ui::Checkbox),
    Badge(ui::Badge),
@@ -223,6 +224,17 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
                   }
                })
                .collect(),
+         }
+      },
+      Made::Range(range) => {
+         // The platform keeps the user's drag, as a slider's does.
+         let low = range.low.clamp(range.min, range.max);
+         PageKind::Range {
+            min:  range.min,
+            max:  range.max,
+            step: range.step,
+            low,
+            high: range.high.clamp(low, range.max),
          }
       },
       Made::Progress(progress) => {

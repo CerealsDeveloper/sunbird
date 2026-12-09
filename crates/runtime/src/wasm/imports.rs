@@ -2208,6 +2208,18 @@ fn check_slider(slider: &ui::Slider) -> Result<(), ui::UiError> {
    Ok(())
 }
 
+/// Refuses a range that could never be drawn or dragged: ends a float cannot
+/// tell apart divide a fraction by zero, and a low end above the high one
+/// would draw a backwards fill.
+fn check_range(range: &ui::Range) -> Result<(), ui::UiError> {
+   let finite =
+      [range.min, range.max, range.step, range.low, range.high].into_iter().all(f32::is_finite);
+   if !finite || range.min >= range.max || range.step < 0.0 || range.low > range.high {
+      return Err(ui::UiError::Invalid);
+   }
+   Ok(())
+}
+
 fn button_of(node: &NodeData) -> Option<ButtonSpec> {
    let Some(ui::Component::Button(button)) = node.component() else {
       return None;
@@ -2453,6 +2465,16 @@ impl ui::HostNode for Guest {
    ) -> Result<(), ui::UiError> {
       check_slider(&slider)?;
       self.update_made(&node, Made::Slider(slider))
+   }
+
+   fn create_range(&mut self, tag: u32, range: ui::Range) -> Result<Resource<Node>, ui::UiError> {
+      check_range(&range)?;
+      self.create_control(tag, PageControl::Range, Made::Range(range))
+   }
+
+   fn update_range(&mut self, node: Resource<Node>, range: ui::Range) -> Result<(), ui::UiError> {
+      check_range(&range)?;
+      self.update_made(&node, Made::Range(range))
    }
 
    fn set_code_highlight(&mut self, node: Resource<Node>, enabled: bool) -> Result<(), ui::UiError> {

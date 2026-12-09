@@ -1766,6 +1766,9 @@ impl Platform for Desktop {
          PageControl::Segmented => gpui::hosted::has_segmented(),
          PageControl::Progress => gpui::hosted::has_progress(),
          PageControl::Slider => gpui::hosted::has_slider() && modal::has_entities(),
+         // Drawn out of plain divs, so it needs nothing of Discord's beyond
+         // the page it sits in.
+         PageControl::Range => true,
          PageControl::Radio => gpui::hosted::has_radio(),
          PageControl::Checkbox => gpui::hosted::has_checkbox(),
          PageControl::Badge => gpui::hosted::has_badge(),
