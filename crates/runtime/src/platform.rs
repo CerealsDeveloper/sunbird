@@ -433,6 +433,18 @@ pub enum TextStyle {
    Code { highlight: bool },
 }
 
+/// Which colour a track the platform draws itself takes. Only for what the
+/// platform draws: a client's own slider keeps whatever colour it has.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TrackAccent {
+   /// The accent of the theme in use, which a client theme repaints.
+   #[default]
+   Theme,
+   /// Discord's own brand blue, which its hosted slider keeps however the
+   /// client is themed, so a range drawn beside one matches it.
+   Discord,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonStyle {
    Primary,
@@ -518,11 +530,12 @@ pub enum PageKind {
    /// as `low,high` decimals. Drawn by the platform itself rather than by a
    /// component of the client's, so it carries no marks.
    Range {
-      min:  f32,
-      max:  f32,
-      step: f32,
-      low:  f32,
-      high: f32,
+      min:    f32,
+      max:    f32,
+      step:   f32,
+      low:    f32,
+      high:   f32,
+      accent: TrackAccent,
    },
    /// A radio group. Picks report [`PageEvent::Typed`] like a select.
    Radio {

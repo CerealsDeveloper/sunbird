@@ -1574,6 +1574,12 @@ declare namespace Phoenix {
     max?: number;
     /// Snaps to multiples of this above `min`. Unsnapped when absent.
     step?: number;
+    /// Which colour the filled part of the track and its thumbs take. Sunbird draws this
+    /// track rather than taking one of Discord's components, so it follows the theme in
+    /// use by default, which a client theme repaints with everything else. `"discord"`
+    /// takes Discord's own brand blue instead, which its hosted slider keeps whatever the
+    /// theme does, for a track drawn beside one.
+    accent?: "theme" | "discord";
   }
 
   /// Where a section sits across the width of its page or panel, and how wide it may

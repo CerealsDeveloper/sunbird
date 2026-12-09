@@ -105,6 +105,16 @@ interface ui {
       marks: list<slider-mark>,
    }
 
+   /// Which colour a track the host draws itself takes, since it is not one of Discord's
+   /// components and so takes no colour from one.
+   enum track-accent {
+      /// The accent of the theme in use, which a client theme repaints with everything else.
+      theme,
+      /// Discord's own brand blue, which its hosted slider keeps whatever the theme does, so
+      /// a range drawn beside one matches it.
+      discord,
+   }
+
    /// Two thumbs on one track, from `min` to `max`, with `low` never passing `high`. Dragging
    /// either end sends `input` with the pair it landed on as `low,high`, two decimals the plugin
    /// parses, and the drag shows until the plugin sets the pair again. A `step` of 0 moves freely.
@@ -115,6 +125,7 @@ interface ui {
       step: f32,
       low: f32,
       high: f32,
+      accent: track-accent,
    }
 
    /// Discord's checkbox with `label` beside it. A click sends `toggled`.
