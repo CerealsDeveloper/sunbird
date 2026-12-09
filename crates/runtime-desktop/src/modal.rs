@@ -1575,6 +1575,10 @@ static MODAL_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(modal_press as *const c_void);
 /// A press on a slider's thumb, which carries the thumb's index plus one.
 static THUMB_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(thumb_press as *const c_void);
 
+/// A press on a plain slider's track, which carries the slice's index plus
+/// one.
+static TRACK_PRESS_VTBL: RcFnVtbl = RcFnVtbl::zst(track_press as *const c_void);
+
 pub const PHASE_BUBBLE: u8 = 0;
 pub const PHASE_CAPTURE: u8 = 1;
 
@@ -4962,12 +4966,16 @@ fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
    let (start, span) = if row.range { (low, high - low) } else { (0.0, low) };
    lane = gpui::push_div(lane, rail(0.0, 1.0, false, &pal, fill)?);
    lane = gpui::push_div(lane, rail(start, span, true, &pal, fill)?);
-   lane = gpui::push_div(lane, thumb(row, crate::slider::Thumb::Low, (low, high), &pal, fill)?);
+   let (low_thumb, grab) = thumb(row, crate::slider::Thumb::Low, (low, high), &pal, fill)?;
+   // Under the thumb, so the thumb's own press is dispatched first and this
+   // one only ever answers the track beside it.
+   if !row.range {
+      lane = click_slices(lane, grab, lane_px(row.width));
+   }
+   lane = gpui::push_div(lane, low_thumb);
    if row.range {
-      lane = gpui::push_div(
-         lane,
-         thumb(row, crate::slider::Thumb::High, (low, high), &pal, fill)?,
-      );
+      let (high_thumb, _) = thumb(row, crate::slider::Thumb::High, (low, high), &pal, fill)?;
+      lane = gpui::push_div(lane, high_thumb);
    }
    track = gpui::push_div(track, lane);
    block = gpui::push_div(block, track);
@@ -5018,7 +5026,7 @@ fn thumb(
    drawn: (f32, f32),
    pal: &crate::mana_theme::SunbirdPalette,
    fill: phoenix_themes::Color,
-) -> Option<RawDiv> {
+) -> Option<(RawDiv, usize)> {
    let (low, high) = drawn;
    let value = match which {
       crate::slider::Thumb::Low => low,
@@ -5065,7 +5073,71 @@ fn thumb(
       s.length(s.at.size[0], gpui_px(0.0));
       s.length(s.at.size[1], gpui_px(THUMB_PX));
    });
-   Some(gpui::push_div(anchor, div))
+   Some((gpui::push_div(anchor, div), index))
+}
+
+/// Cuts a plain track into slices, each a press that moves the thumb to the
+/// middle of the slice. GPUI hands a listener no position, so a slice is how
+/// a press says where on the track it landed, and one this wide lands the
+/// thumb within a few pixels of the hand; a press that turns into a drag then
+/// follows the pointer exactly.
+fn click_slices(mut lane: RawDiv, grab: usize, span: f32) -> RawDiv {
+   const SLICE_PX: f32 = 5.0;
+   /// The most slices a track is cut into, so a wide one does not fill the
+   /// frame with listeners.
+   const SLICES: f32 = 64.0;
+
+   #[expect(
+      clippy::cast_possible_truncation,
+      clippy::cast_sign_loss,
+      reason = "clamped to 1..=SLICES before the cast"
+   )]
+   let count = (span / SLICE_PX).clamp(1.0, SLICES) as u16;
+   let width = 1.0 / f32::from(count);
+   for slice in 0..count {
+      let Some(mut div) = gpui::raw_div() else {
+         break;
+      };
+      let left = f32::from(slice) * width;
+      gpui::style_div(&mut div, |s| {
+         s.set(s.at.position, POSITION_ABSOLUTE);
+         s.length(s.at.inset[3], gpui::fraction(left));
+         s.length(s.at.inset[0], gpui_px(0.0));
+         s.length(s.at.size[0], gpui::fraction(width));
+         s.length(s.at.size[1], gpui_px(THUMB_PX));
+      });
+      let index = crate::slider::add_click(crate::slider::Click {
+         grab,
+         fraction: left + width / 2.0,
+      });
+      gpui::pointing(&mut div);
+      // The data pointer is the slice's index plus one, as a thumb's is,
+      // since zero is the null a listener is never given.
+      if !listen_mouse_down(&mut div, (index + 1) as *mut u8, &TRACK_PRESS_VTBL) {
+         break;
+      }
+      lane = gpui::push_div(lane, div);
+   }
+   lane
+}
+
+/// Moves a plain track's thumb to a press on the track itself, which
+/// [`crate::slider::step`] then follows like any other drag.
+unsafe fn track_press(
+   data: *const u8,
+   _event: *const c_void,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      // A press on the thumb is dispatched first, being drawn over these,
+      // and takes the drag with it, so this answers only the bare track.
+      if phase == PHASE_BUBBLE && !crate::slider::sliding() && hovered(hitbox, window) {
+         crate::slider::jump((data as usize).wrapping_sub(1));
+      }
+   });
 }
 
 /// Starts a thumb's drag, which [`crate::slider::step`] then follows.
