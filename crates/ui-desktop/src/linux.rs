@@ -1,7 +1,8 @@
 //! Linux desktop backend through the usual freedesktop command-line helpers,
-//! so the crate links nothing beyond libc. The pointer and Discord's window
-//! come from GPUI's own mouse-move events (see `note_pointer`), since nothing
-//! answers either for a native Wayland surface.
+//! so the crate links nothing beyond libc. Discord's window comes from GPUI's
+//! own mouse-move events (see `note_window`) and the pointer from the hooks
+//! the runtime hands in (see `set_pointer_source`), since nothing answers
+//! either for a native Wayland surface.
 
 use std::{
    collections::HashMap,
@@ -316,7 +317,7 @@ pub struct Host;
 
 impl DesktopHost for Host {
    fn pointer() -> Option<Pointer> {
-      crate::noted_pointer()
+      crate::pointer_source()
    }
 
    fn window_size() -> Option<(f32, f32)> {

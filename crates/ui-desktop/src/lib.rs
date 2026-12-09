@@ -18,7 +18,6 @@ use std::{
    sync::{
       Arc,
       Mutex,
-      MutexGuard,
       OnceLock,
       PoisonError,
       atomic::{
@@ -433,29 +432,16 @@ pub fn pointer() -> Option<Pointer> {
    Os::pointer()
 }
 
-/// The last pointer `note_pointer` recorded, which is what Linux reports.
-static NOTED: Mutex<Option<Pointer>> = Mutex::new(None);
+/// What answers [`pointer`] on Linux, where neither this crate nor GPUI has a
+/// reader of its own. The runtime hooks libwayland-client and libxcb for its
+/// shortcuts and keeps the pointer from the same events, so it hands that
+/// reader in rather than this crate linking a display library.
+static SOURCE: OnceLock<fn() -> Option<Pointer>> = OnceLock::new();
 
-fn noted() -> MutexGuard<'static, Option<Pointer>> {
-   NOTED.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Records the pointer from a GPUI mouse-move event, in the window's points.
-/// Linux reads the pointer this way, since a native Wayland window is not
-/// visible to an X query, so every other OS ignores it.
-pub fn note_pointer(x: f32, y: f32, primary_down: bool) {
-   *noted() = Some(Pointer { x, y, primary_down });
-}
-
-/// Records that the primary button is down.
-///
-/// GPUI reports a held button only with the next move, so a drag read straight
-/// after a press would see the button up and end on the frame that started it.
-/// Ignored where the OS answers the pointer itself.
-pub fn note_press() {
-   if let Some(at) = noted().as_mut() {
-      at.primary_down = true;
-   }
+/// Sets what [`pointer`] answers on Linux. Only the first source counts, and
+/// every other OS asks its own API and ignores it.
+pub fn set_pointer_source(source: fn() -> Option<Pointer>) {
+   let _ = SOURCE.set(source);
 }
 
 /// The last window `note_window` recorded, which is what Linux reports.
@@ -478,8 +464,8 @@ pub(crate) fn noted_window() -> Option<(f32, f32)> {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn noted_pointer() -> Option<Pointer> {
-   *noted()
+pub(crate) fn pointer_source() -> Option<Pointer> {
+   SOURCE.get().and_then(|source| source())
 }
 
 /// The primary screen's size, or `None` where this OS has no reader yet.
