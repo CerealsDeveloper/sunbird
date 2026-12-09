@@ -1038,7 +1038,7 @@ fn schedule_next_frame(window: *mut c_void, app: *mut c_void) {
    std::thread::spawn(|| {
       loop {
          std::thread::sleep(FALLBACK_TICK);
-         let keep_going = active_modal().transition.is_some();
+         let keep_going = active_modal().transition.is_some() || drag_live();
          force_redraw();
          if !keep_going {
             break;
@@ -1114,15 +1114,44 @@ static FIELD_ENTITIES: LazyLock<Mutex<FieldEntities>> = LazyLock::new(|| {
 /// be filled from its section's `initial`.
 struct PageFieldState {
    entity: RawEntity,
-   seen:   String,
-   refill: bool,
+   /// So a closed page's entity is only taken by a box of the same shape.
+   multiline: bool,
+   seen:      String,
+   refill:    bool,
    /// The value last set, so the first read can tell it from a user edit.
    written: Option<String>,
 }
 
-/// Page text boxes by section id, kept while Discord runs.
+/// Page text boxes by section id, while their page or panel is open.
 static PAGE_FIELDS: LazyLock<Mutex<HashMap<String, PageFieldState>>> =
    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Closed pages' text box entities, which the boxes drawn next take rather
+/// than make more: the runtime has no way to drop an entity, so they live
+/// while Discord runs the way sliders' do.
+static FREE_FIELDS: LazyLock<Mutex<Vec<(bool, RawEntity)>>> =
+   LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Hands page `page`'s text box entities to the boxes drawn next, for a page
+/// or panel that closed: a reopened one counts up from the plugin's next id,
+/// so these keys never come back.
+pub fn recycle_fields(page: u64) {
+   let prefixes = [
+      format!("sunbird-page-{page}-"),
+      format!("sunbird-tree-{page}-"),
+   ];
+   let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+   let mut free = FREE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+   fields.retain(|id, field| {
+      let open = !prefixes.iter().any(|prefix| id.starts_with(prefix));
+      if !open {
+         free.push((field.multiline, field.entity));
+      }
+      open
+   });
+   drop(free);
+   drop(fields);
+}
 
 /// A page slider's `Entity<SliderState>`, the range and value the plugin
 /// last set, and the value last seen in the state.
@@ -1216,12 +1245,27 @@ fn ensure_page_field(
    if let Some(entity) = existing {
       return Some(entity);
    }
-   // SAFETY: called from a GPUI callback with live `app` and `window`.
-   let entity = unsafe { new_field_entity(app, window, multiline, placeholder) }?;
+   let recycled = {
+      let mut free = FREE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+      let taken = free
+         .iter()
+         .position(|&(was, _)| was == multiline)
+         .map(|at| free.swap_remove(at).1);
+      drop(free);
+      taken
+   };
+   let entity = match recycled {
+      Some(entity) => entity,
+      // SAFETY: called from a GPUI callback with live `app` and `window`.
+      None => unsafe { new_field_entity(app, window, multiline, placeholder) }?,
+   };
    {
       let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+      // `refill` writes the section's own value before anything reads the
+      // box, so a recycled one never shows the text it closed with.
       fields.entry(id.to_owned()).or_insert(PageFieldState {
          entity,
+         multiline,
          seen: String::new(),
          refill: true,
          written: None,
@@ -1307,38 +1351,75 @@ enum ModalAction {
    SubmitInstallUrl,
 }
 
-static MODAL_ACTIONS: LazyLock<Mutex<Vec<ModalAction>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+/// This frame's actions and the frame before it. A press is dispatched after
+/// the frame that drew the button, and another render can start a frame in
+/// between (Settings renders through a detour of its own), so an id carries
+/// its generation and the last two answer.
+struct ModalActions {
+   generation: u64,
+   live:       Vec<ModalAction>,
+   before:     Vec<ModalAction>,
+}
 
-/// Drops last frame's actions and thumbs, which the elements that carried
-/// their indices go with. A page is built either from the workspace overlay
-/// or from the Settings layer, and panels only from the former, so both
-/// call this and the millisecond keeps one frame from dropping what the
-/// other just registered.
+static MODAL_ACTIONS: LazyLock<Mutex<ModalActions>> = LazyLock::new(|| {
+   Mutex::new(ModalActions {
+      generation: 0,
+      live:       Vec::new(),
+      before:     Vec::new(),
+   })
+});
+
+/// Opens a frame: last frame's actions become the ones before, and its thumbs
+/// go with the elements that carried their indices. A page is built either
+/// from the workspace overlay or from the Settings layer, and panels only
+/// from the former, so both call this and the millisecond keeps one frame
+/// from dropping what the other just registered.
 fn start_frame() {
    static LAST: AtomicU64 = AtomicU64::new(u64::MAX);
    let now = gpui::now_ms();
    if LAST.swap(now, Ordering::Relaxed) == now {
       return;
    }
-   MODAL_ACTIONS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .clear();
+   let mut actions = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+   actions.before = std::mem::take(&mut actions.live);
+   actions.generation = actions.generation.wrapping_add(1);
+   drop(actions);
    crate::slider::clear_grabs();
 }
 
+/// An action id's low half is its place in its frame's table, the high half
+/// the generation that registered it.
+const ACTION_INDEX: u64 = 0xFFFF_FFFF;
+
 fn register_modal_action(action: ModalAction) -> u64 {
-   let mut list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-   let id = list.len() as u64;
-   list.push(action);
-   id
+   let mut actions = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+   let index = actions.live.len() as u64;
+   actions.live.push(action);
+   actions.generation << 32 | (index & ACTION_INDEX)
 }
 
 fn lookup_modal_action(id: u64) -> Option<ModalAction> {
-   let list = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
-   usize::try_from(id)
+   let actions = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
+   let generation = id >> 32;
+   let list = if generation == actions.generation {
+      &actions.live
+   } else if generation == actions.generation.wrapping_sub(1) {
+      &actions.before
+   } else {
+      return None;
+   };
+   let found = usize::try_from(id & ACTION_INDEX)
       .ok()
-      .and_then(|idx| list.get(idx).cloned())
+      .and_then(|index| list.get(index).cloned());
+   drop(actions);
+   found
+}
+
+/// Whether a drag of ours is live: a panel's card, a scrollbar's thumb or a
+/// slider's. All three follow the OS pointer between frames, so a fallback
+/// pump has to keep forcing frames while any of them is held.
+pub fn drag_live() -> bool {
+   crate::floating_panels::dragging() || crate::scrollbar::dragging() || crate::slider::sliding()
 }
 
 // ---------------------------------------------------------------------------
@@ -4705,9 +4786,9 @@ fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
    let (start, span) = if row.range { (low, high - low) } else { (0.0, low) };
    track = gpui::push_div(track, rail(0.0, 1.0, false, &pal)?);
    track = gpui::push_div(track, rail(start, span, true, &pal)?);
-   track = gpui::push_div(track, thumb(row, crate::slider::Thumb::Low, low, &pal)?);
+   track = gpui::push_div(track, thumb(row, crate::slider::Thumb::Low, (low, high), &pal)?);
    if row.range {
-      track = gpui::push_div(track, thumb(row, crate::slider::Thumb::High, high, &pal)?);
+      track = gpui::push_div(track, thumb(row, crate::slider::Thumb::High, (low, high), &pal)?);
    }
    block = gpui::push_div(block, track);
    Some(block)
@@ -4744,10 +4825,17 @@ fn rail(
 fn thumb(
    row: &SliderRow<'_>,
    which: crate::slider::Thumb,
-   // Where it is drawn, which is the drag's value while one is live.
-   value: f32,
+   // The pair as drawn, which is the drag's while one is live: a press
+   // during the settle after a drag starts from what is on screen rather
+   // than from the spec the plugin has yet to catch up with.
+   drawn: (f32, f32),
    pal: &crate::mana_theme::SunbirdPalette,
 ) -> Option<RawDiv> {
+   let (low, high) = drawn;
+   let value = match which {
+      crate::slider::Thumb::Low => low,
+      crate::slider::Thumb::High => high,
+   };
    let index = crate::slider::add_grab(crate::slider::Grab {
       page:     row.page,
       section:  row.section,
@@ -4756,8 +4844,8 @@ fn thumb(
       range:    row.range,
       span:     row.width.px().max(1.0),
       snap:     Arc::clone(row.snap),
-      low:      row.low,
-      high:     row.high,
+      low,
+      high,
       on_slide: Arc::clone(row.on_slide),
    });
    let mut div = gpui::raw_div()?;
@@ -5334,6 +5422,10 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
       s.set(s.at.justify_content, ALIGN_CENTER);
       s.solid_background([0.0, 0.0, 0.0, 0.68 * alpha]);
    });
+   // On Linux the pointer is only what a GPUI mouse move noted, and a page
+   // opens with no panel container to note it, so the scrim does.
+   crate::pointer_track::track(&mut scrim);
+   crate::pointer_track::track_window(&mut scrim);
    let mut card = gpui::raw_div()?;
    // Keep ScaleFade mounted at progress 1.0 once settled so layout does not shift.
    let mut wrapped = match wrap_scale_fade(modal_any, progress, instance_id) {
