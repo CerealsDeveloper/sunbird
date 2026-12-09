@@ -724,8 +724,16 @@ unsafe fn header(
    // nothing, which leaves the controls alone rather than dropping the card.
    if let Some(extra) = &panel.header {
       // SAFETY: the render's live window and app, as the caller gives them.
-      let drawn =
-         unsafe { crate::modal::draw_page_nodes(&extra.root, id, &extra.on_event, window, app) };
+      let drawn = unsafe {
+         crate::modal::draw_page_nodes(
+            &extra.root,
+            id,
+            &extra.on_event,
+            body_width(panel),
+            window,
+            app,
+         )
+      };
       if let Some(div) = drawn {
          controls = gpui::push_div(controls, div);
       }

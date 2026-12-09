@@ -513,6 +513,17 @@ pub enum PageKind {
       value: f32,
       marks: Vec<SliderMark>,
    },
+   /// Two thumbs on one track over `min..=max` in `step`s, the low end kept
+   /// under the high one. A drag reports [`PageEvent::Typed`] with the pair
+   /// as `low,high` decimals. Drawn by the platform itself rather than by a
+   /// component of the client's, so it carries no marks.
+   Range {
+      min:  f32,
+      max:  f32,
+      step: f32,
+      low:  f32,
+      high: f32,
+   },
    /// A radio group. Picks report [`PageEvent::Typed`] like a select.
    Radio {
       entries:  Vec<SelectEntry>,
@@ -537,13 +548,14 @@ pub struct SliderMark {
    pub label: Option<String>,
 }
 
-/// A page control only the client's own component draws, which a platform
-/// offers where it has that component.
+/// A page control a platform draws only where it can: most are the client's
+/// own component, so a platform offers them where it has that component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageControl {
    Segmented,
    Progress,
    Slider,
+   Range,
    Radio,
    Checkbox,
    Badge,

@@ -41,11 +41,56 @@ pub type OnSlide = Arc<dyn Fn(f32, f32) + Send + Sync>;
 /// lock, so it stays arithmetic.
 pub type Snap = Arc<dyn Fn(f32) -> f32 + Send + Sync>;
 
+/// A track's own units, which the drag knows nothing of: it draws and drags
+/// in fractions from 0 to 1, and a track maps those to the values a plugin
+/// asked for.
+#[derive(Clone, Copy)]
+pub struct Scale {
+   pub min:  f32,
+   pub max:  f32,
+   /// Zero leaves a value unsnapped.
+   pub step: f32,
+}
+
+impl Scale {
+   /// What the track spans, never zero: bounds a float cannot tell apart
+   /// would divide by zero however far apart they were written.
+   fn span(self) -> f32 {
+      let span = self.max - self.min;
+      if span == 0.0 { 1.0 } else { span }
+   }
+
+   pub fn to_fraction(self, value: f32) -> f32 {
+      ((value - self.min) / self.span()).clamp(0.0, 1.0)
+   }
+
+   pub fn to_value(self, fraction: f32) -> f32 {
+      let value = fraction.clamp(0.0, 1.0).mul_add(self.span(), self.min);
+      if self.step > 0.0 {
+         let steps = ((value - self.min) / self.step).round();
+         steps
+            .mul_add(self.step, self.min)
+            .clamp(self.min.min(self.max), self.max.max(self.min))
+      } else {
+         value
+      }
+   }
+
+   /// Where a thumb dragged to `fraction` is drawn: the value the track
+   /// reports for it, back in fractions.
+   pub fn snapped(self, fraction: f32) -> f32 {
+      self.to_fraction(self.to_value(fraction))
+   }
+}
+
 /// A thumb this frame drew, which its press listener names by index.
 #[derive(Clone)]
 pub struct Grab {
    pub page:     u64,
    pub section:  usize,
+   /// The node that drew it inside a wasm plugin's tree, which is one
+   /// section however many tracks it holds. Zero for a section of its own.
+   pub node:     u32,
    pub thumb:    Thumb,
    pub range:    bool,
    /// How many pixels the track spans, so pointer travel maps to 0 to 1.
@@ -120,16 +165,17 @@ pub fn start(index: usize) {
    crate::modal::refresh_overlays();
 }
 
-/// What the section at `page` and `section` is drawn with while a hand holds
-/// one of its thumbs, or just after letting go, in place of the plugin's own
-/// values.
-pub fn live(page: u64, section: usize) -> Option<(f32, f32)> {
+/// What the track at `page`, `section` and `node` is drawn with while a hand
+/// holds one of its thumbs, or just after letting go, in place of the
+/// plugin's own values.
+pub fn live(page: u64, section: usize, node: u32) -> Option<(f32, f32)> {
    let held = slide();
    let found = held
       .as_ref()
       .filter(|slide| {
          slide.grab.page == page
             && slide.grab.section == section
+            && slide.grab.node == node
             && slide.done.is_none_or(|done| done.elapsed() < SETTLE)
       })
       .map(|slide| slide.at);

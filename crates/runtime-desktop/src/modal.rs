@@ -3483,19 +3483,26 @@ pub unsafe fn draw_page_nodes(
    root: &PageNode,
    page: u64,
    on_event: &Arc<dyn Fn(PageEvent) + Send + Sync>,
+   width: BodyWidth,
    window: *mut c_void,
    app: *mut c_void,
 ) -> Option<RawDiv> {
    Tree {
       msym: MODAL_SYM.get()?,
       page,
+      section: HEADER_SECTION,
       on_event,
+      width,
       window,
       app,
       compact: true,
    }
    .build(root)
 }
+
+/// The header's tree, told apart from the body's: both are drawn for the one
+/// page, and a track is named by the section it is in.
+const HEADER_SECTION: usize = usize::MAX;
 
 #[expect(clippy::too_many_lines, reason = "one arm per section kind")]
 fn build_page_body(
@@ -3568,6 +3575,7 @@ fn build_page_body(
             let row = slider_row(&SliderRow {
                page,
                section: sec_idx,
+               node: 0,
                title: title.as_deref(),
                readout: readout.as_deref(),
                low: *value,
@@ -3590,6 +3598,7 @@ fn build_page_body(
             let row = slider_row(&SliderRow {
                page,
                section: sec_idx,
+               node: 0,
                title: title.as_deref(),
                readout: readout.as_deref(),
                low: *low,
@@ -3730,7 +3739,9 @@ fn build_page_body(
             let tree = Tree {
                msym,
                page: *page,
+               section: sec_idx,
                on_event,
+               width: width.within(frame.max_width),
                window,
                app,
                compact: false,
@@ -3834,7 +3845,12 @@ static OPEN_SELECTS: Mutex<BTreeSet<(u64, u32)>> = Mutex::new(BTreeSet::new());
 struct Tree<'a> {
    msym:     &'a ModalSymbols,
    page:     u64,
+   /// Which section of the page the tree is, so a track in it is named apart
+   /// from one in another tree of the same page.
+   section:  usize,
    on_event: &'a Arc<dyn Fn(PageEvent) + Send + Sync>,
+   /// What a range's track spans, as the body gave it.
+   width:    BodyWidth,
    window:   *mut c_void,
    app:      *mut c_void,
    /// Drawn in a panel's header rather than a body, where Discord's own
@@ -4094,6 +4110,43 @@ impl Tree<'_> {
             value,
             marks,
          } => self.slider(node, [*min, *max, *step, *value], marks),
+         PageKind::Range {
+            min,
+            max,
+            step,
+            low,
+            high,
+         } => {
+            let scale = crate::slider::Scale {
+               min:  *min,
+               max:  *max,
+               step: *step,
+            };
+            let snap: crate::slider::Snap = Arc::new(move |at| scale.snapped(at));
+            let on_event = Arc::clone(self.on_event);
+            let key = node.key;
+            let on_slide: crate::slider::OnSlide = Arc::new(move |low, high| {
+               let (low, high) = (scale.to_value(low), scale.to_value(high));
+               on_event(PageEvent::Typed(key, format!("{low},{high}")));
+            });
+            slider_row(&SliderRow {
+               page:     self.page,
+               section:  self.section,
+               node:     key,
+               title:    None,
+               readout:  None,
+               low:      scale.to_fraction(*low),
+               high:     scale.to_fraction(*high),
+               snap:     &snap,
+               range:    true,
+               // How wide a node is drawn is its parent's business, and a
+               // row that shrinks to its content leaves a stretched track
+               // spanning nothing, so the track takes the body's width in
+               // pixels and a drag maps to exactly what was drawn.
+               width:    BodyWidth::Fitted(self.width.px()),
+               on_slide: &on_slide,
+            })
+         },
          PageKind::Progress { value, label } => {
             let mut bar = gpui::hosted::progress(&self.id(node), *value, label)?;
             let mut wrap = gpui::raw_div()?;
@@ -4520,6 +4573,9 @@ const THUMB_PX: f32 = 14.0;
 struct SliderRow<'a> {
    page:     u64,
    section:  usize,
+   /// The node that drew it in a wasm plugin's tree, zero in a page's own
+   /// section ([`crate::slider::Grab::node`]).
+   node:     u32,
    title:    Option<&'a str>,
    readout:  Option<&'a str>,
    low:      f32,
@@ -4568,7 +4624,8 @@ fn push_section(body: RawDiv, mut section: RawDiv, frame: SectionFrame) -> RawDi
 /// pulls it back mid-drag.
 fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
    let pal = crate::mana_theme::sunbird_palette();
-   let (low, high) = crate::slider::live(row.page, row.section).unwrap_or((row.low, row.high));
+   let (low, high) =
+      crate::slider::live(row.page, row.section, row.node).unwrap_or((row.low, row.high));
    let (low, high) = (low.clamp(0.0, 1.0), high.clamp(0.0, 1.0));
    let mut block = gpui::v_stack(6.0)?;
    gpui::style_div(&mut block, |s| s.length(s.at.size[0], W_FULL));
@@ -4654,6 +4711,7 @@ fn thumb(
    let index = crate::slider::add_grab(crate::slider::Grab {
       page:     row.page,
       section:  row.section,
+      node:     row.node,
       thumb:    which,
       range:    row.range,
       span:     row.width.px().max(1.0),

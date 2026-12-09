@@ -105,6 +105,18 @@ interface ui {
       marks: list<slider-mark>,
    }
 
+   /// Two thumbs on one track, from `min` to `max`, with `low` never passing `high`. Dragging
+   /// either end sends `input` with the pair it landed on as `low,high`, two decimals the plugin
+   /// parses, and the drag shows until the plugin sets the pair again. A `step` of 0 moves freely.
+   /// The host draws this itself rather than from a component of Discord's, so it has no marks.
+   record range {
+      min: f32,
+      max: f32,
+      step: f32,
+      low: f32,
+      high: f32,
+   }
+
    /// Discord's checkbox with `label` beside it. A click sends `toggled`.
    record checkbox {
       label: string,
@@ -221,6 +233,11 @@ interface ui {
       create-slider: static func(tag: u32, slider: slider) -> result<node, ui-error>;
       /// `wrong-kind` on a node not made with `create-slider`.
       update-slider: func(slider: slider) -> result<_, ui-error>;
+      /// A two-thumb range the host draws. `invalid` unless `min` is below `max`, `step` is 0
+      /// or above and `low` is at most `high`, and `not-on-this-platform` on phones.
+      create-range: static func(tag: u32, range: range) -> result<node, ui-error>;
+      /// `wrong-kind` on a node not made with `create-range`.
+      update-range: func(range: range) -> result<_, ui-error>;
       /// Discord's radio group, one row per entry. A pick sends `input` with its value. Phones draw
       /// the entries as settings rows with a check on the pick. Refused like `create-segmented`
       /// on desktop builds without it.
