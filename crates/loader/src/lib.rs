@@ -8,6 +8,9 @@
 //! loader lock. Plugins come from the bundle stored beside this library (when
 //! present) plus `$PHOENIX_HOME/plugins`.
 
+#[cfg(windows)]
+#[path = "../../inject/src/channel.rs"]
+mod channel;
 #[cfg(target_os = "android")] mod faults;
 
 use std::{
@@ -256,12 +259,18 @@ fn home() -> PathBuf {
    }
    #[cfg(windows)]
    {
-      // Sits directly under `%LOCALAPPDATA%\DiscordPhoenix\sunbird` so its
-      // parent matches Phoenix's `store/<account>/cache.sqlite` root.
-      let base = env::var_os("LOCALAPPDATA")
-         .filter(|dir| !dir.is_empty())
-         .map_or_else(env::temp_dir, PathBuf::from);
-      base.join("DiscordPhoenix").join("sunbird")
+      // Sits directly under Phoenix's data folder so its parent matches the
+      // `store/<account>/cache.sqlite` root.
+      env::current_exe()
+         .ok()
+         .and_then(|exe| channel::data_dir(exe.parent()?))
+         .unwrap_or_else(|| {
+            env::var_os("LOCALAPPDATA")
+               .filter(|dir| !dir.is_empty())
+               .map_or_else(env::temp_dir, PathBuf::from)
+               .join("DiscordPhoenix")
+         })
+         .join("sunbird")
    }
 }
 

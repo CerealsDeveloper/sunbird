@@ -26,6 +26,7 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)] mod channel;
 #[cfg(windows)] mod discord;
 #[cfg(windows)] mod http;
 #[cfg(any(windows, test))] mod loaders;
@@ -253,10 +254,16 @@ mod windows {
    }
 
    /// Every running process of `exe`, opened to end it: Discord's main
-   /// process and its helpers.
+   /// process and its helpers. In a channel install that includes an older
+   /// build still running, which a second start would hand off to.
    fn running(exe: &Path) -> Vec<(Handle, u32)> {
       let name = exe.file_name().unwrap_or_default();
       let want = exe.as_os_str().to_string_lossy().to_lowercase();
+      let channel = |exe: &Path| {
+         let root = crate::channel::root(exe.parent()?)?;
+         Some(root.as_os_str().to_string_lossy().to_lowercase())
+      };
+      let want_channel = channel(exe);
       // SAFETY: a process snapshot of the whole system.
       let snapshot = unsafe { CreateToolhelp32Snapshot(SNAPSHOT_PROCESSES, 0) };
       if snapshot as isize == -1 {
@@ -282,7 +289,9 @@ mod windows {
                   QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &raw mut len)
                } != 0;
                let path = String::from_utf16_lossy(&path[..len as usize]).to_lowercase();
-               if named && path == want {
+               let same = path == want
+                  || want_channel.is_some() && channel(Path::new(&path)) == want_channel;
+               if named && same {
                   found.push((process, pid));
                } else {
                   // SAFETY: opened above, closed once.
@@ -512,13 +521,21 @@ mod windows {
 
    /// The saved Discord install, while it still holds Phoenix.
    fn saved_app(home: &Path) -> Option<PathBuf> {
-      let app = PathBuf::from(fs::read_to_string(home.join(DISCORD_FILE)).ok()?.trim());
-      crate::discord::phoenix(&app).map(|_| app)
+      let saved = PathBuf::from(fs::read_to_string(home.join(DISCORD_FILE)).ok()?.trim());
+      if let Some(app) = crate::discord::app_in(&saved) {
+         return Some(app);
+      }
+      // A saved channel install whose builds can't be listed (Windows lets
+      // known files open without list access) stays picked, rather than
+      // discovering and launching a different install. Any other saved path
+      // without Phoenix falls through to discovery.
+      saved.join("Update.exe").is_file().then_some(saved)
    }
 
    fn save_app(home: &Path, app: &Path) {
+      let saved = crate::discord::saved_path(app);
       let _ = fs::create_dir_all(home)
-         .and_then(|()| fs::write(home.join(DISCORD_FILE), app.as_os_str().as_encoded_bytes()));
+         .and_then(|()| fs::write(home.join(DISCORD_FILE), saved.as_os_str().as_encoded_bytes()));
    }
 
    /// The folder holding Discord's executable: `--discord`'s, saved when this
@@ -556,8 +573,10 @@ mod windows {
          save_app(home, &app);
          app
       };
+      // The channel install rather than its build, so a restart after
+      // Discord's updater added a build starts the newest.
       // SAFETY: the launcher is single-threaded.
-      unsafe { env::set_var(DISCORD_VAR, &app) };
+      unsafe { env::set_var(DISCORD_VAR, crate::discord::saved_path(&app)) };
       Some(app)
    }
 
@@ -736,19 +755,18 @@ mod windows {
       })
    }
 
-   /// `launcher.conf` in Sunbird's home, which its settings write
-   /// (`crates/runtime-desktop/src/config.rs`).
-   fn conf_path(local: &Path) -> PathBuf {
-      local
-         .join("DiscordPhoenix")
+   /// `launcher.conf` in Sunbird's home beside `app`'s data, which its
+   /// settings write (`crates/runtime-desktop/src/config.rs`).
+   fn conf_path(local: &Path, app: &Path) -> PathBuf {
+      crate::discord::data_dir(local, app)
          .join("sunbird")
          .join("launcher.conf")
    }
 
    /// The channel to update from: the one asked for, saved first so
    /// Sunbird's settings and later starts follow it, or the saved one.
-   fn channel(local: &Path, asked: Option<Channel>) -> misstep::Result<Channel> {
-      let path = conf_path(local);
+   fn channel(local: &Path, app: &Path, asked: Option<Channel>) -> misstep::Result<Channel> {
+      let path = conf_path(local, app);
       let conf = match fs::read_to_string(&path) {
          Ok(conf) => conf,
          Err(err) if err.kind() == io::ErrorKind::NotFound => String::new(),
@@ -1052,7 +1070,7 @@ mod windows {
       self_updated: bool,
       asked: Option<Channel>,
    ) -> misstep::Result<Option<PathBuf>> {
-      let channel = channel(local, asked)?;
+      let channel = channel(local, app, asked)?;
       fs::create_dir_all(home)?;
       let launcher = home.join("sunbird.exe");
       // What the last self-update moved aside, once that launcher exited.
@@ -1073,7 +1091,7 @@ mod windows {
          let _ = crate::shortcuts::route(app, &launcher);
       }
       let dll = home.join("phoenix.dll");
-      let auto = auto_update(local);
+      let auto = auto_update(local, app);
       let installed = fs::read_to_string(home.join("version.txt")).unwrap_or_default();
       let switching = Channel::of_version(installed.trim()) != channel;
       // A missing DLL is always downloaded, whatever the setting says.
@@ -1232,8 +1250,8 @@ mod windows {
 
    /// Whether `launcher.conf`, which Sunbird's settings write into its home
    /// (`crates/runtime-desktop/src/config.rs`), leaves updates on.
-   fn auto_update(local: &Path) -> bool {
-      fs::read_to_string(conf_path(local)).map_or(true, |text| auto_update_in(&text))
+   fn auto_update(local: &Path, app: &Path) -> bool {
+      fs::read_to_string(conf_path(local, app)).map_or(true, |text| auto_update_in(&text))
    }
 
    fn auto_update_in(conf: &str) -> bool {
