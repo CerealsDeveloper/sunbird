@@ -126,10 +126,10 @@ static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
 /// press to the control. Read once and only while fresh, because a control
 /// that keeps the press to itself leaves its reading behind.
 static CONTROL_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
-/// How long a control's press stands between the card and a drag. Only the
-/// card's own listener for that same press should see it, which is the next
-/// thing GPUI calls.
-const CONTROL_PRESS_WINDOW: Duration = Duration::from_millis(100);
+/// How long a control's press stands between the card and a drag. The
+/// listeners of one press run microseconds apart, so this only has to outlive
+/// a dispatch: a later press on the header still drags the panel.
+const CONTROL_PRESS_WINDOW: Duration = Duration::from_millis(10);
 /// Whether [`pump_drag`] already has a thread forcing frames.
 static PUMPING: AtomicBool = AtomicBool::new(false);
 /// A drag's frame interval where frames have to be forced, near 60 Hz.
@@ -366,24 +366,37 @@ pub fn move_to(id: u64, at: (f32, f32)) -> bool {
 pub fn close(id: u64) -> bool {
    let mut panels = panels();
    let before = panels.len();
-   let slot = panels
+   let found = panels
       .iter()
       .find(|panel| panel.id == id)
-      .map(|panel| panel.slot);
+      .map(|panel| (panel.slot, panel.owner.is_empty()));
    panels.retain(|panel| panel.id != id);
    let closed = panels.len() != before;
    drop(panels);
-   if let Some(slot) = slot {
+   if let Some((slot, _)) = found {
       give_slot(slot);
    }
    if closed {
       drag().take_if(|drag| drag.panel == id);
-      crate::modal::recycle_sliders(id);
-      crate::modal::recycle_fields(id);
-      crate::modal::forget_panel_actions(id);
+      recycle(id, found.is_some_and(|(_, wasm)| wasm));
       crate::modal::refresh_overlays();
    }
    closed
+}
+
+/// Hands a closed panel's text boxes and slider states to the ones drawn
+/// next. A wasm panel's are keyed by the nodes its tree drew and a JS
+/// panel's by the sections the plugin numbered, and the two counters
+/// overlap, so only the kind that drew them is named.
+fn recycle(id: u64, wasm: bool) {
+   let page = crate::modal::page_outside_modal(id);
+   if wasm {
+      crate::modal::recycle_sliders(page);
+      crate::modal::recycle_fields(None, Some(page));
+   } else {
+      crate::modal::recycle_fields(Some(id), None);
+   }
+   crate::modal::forget_panel_actions(id);
 }
 
 /// Closes every panel `owner` opened, for an unloaded or reloaded plugin.
@@ -403,9 +416,7 @@ pub fn close_owner(owner: &str) {
    if !gone.is_empty() {
       drag().take_if(|drag| gone.contains(&drag.panel));
       for id in gone {
-         crate::modal::recycle_sliders(id);
-         crate::modal::recycle_fields(id);
-         crate::modal::forget_panel_actions(id);
+         recycle(id, owner.is_empty());
       }
       crate::modal::refresh_overlays();
    }
@@ -659,15 +670,20 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             // again puts the panel back out where it was left.
             at:        clamp(panel.at, held_width(panel)),
             slot:      panel.slot,
-            // Taken here, inside the render, so the rewind below happens on
-            // the UI thread and only once.
-            rewind:    std::mem::take(&mut panel.rewind),
+            // Taken inside the render, so the rewind below happens on the UI
+            // thread and only once, and only for a panel that draws a body:
+            // a minimized one keeps it pending until it is expanded.
+            rewind:    !panel.minimized && std::mem::take(&mut panel.rewind),
             minimized: panel.minimized,
             chrome:    panel.chrome,
             header:    panel.header.clone(),
          }
       })
       .collect();
+   // A close that lands between this snapshot and the draw below leaves a
+   // table the draw registers into again, so each frame drops the tables of
+   // panels the list no longer holds.
+   crate::modal::retain_panel_actions(&drawn.iter().map(|panel| panel.id).collect::<Vec<u64>>());
    if drawn.is_empty() {
       return None;
    }
@@ -851,7 +867,7 @@ unsafe fn header(
       let drawn = unsafe {
          crate::modal::draw_page_nodes(
             &extra.root,
-            id,
+            crate::modal::page_outside_modal(id),
             &extra.on_event,
             body_width(panel),
             window,

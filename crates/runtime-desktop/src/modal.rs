@@ -1127,14 +1127,24 @@ static PAGE_FIELDS: LazyLock<Mutex<HashMap<String, PageFieldState>>> =
 static FREE_FIELDS: LazyLock<Mutex<Vec<(bool, RawEntity)>>> =
    LazyLock::new(|| Mutex::new(Vec::new()));
 
-/// Hands page `page`'s text box entities to the boxes drawn next, for a page
-/// or panel that closed: a reopened one counts up from the plugin's next id,
-/// so these keys never come back.
-pub fn recycle_fields(page: u64) {
-   let prefixes = [
-      format!("sunbird-page-{page}-"),
-      format!("sunbird-tree-{page}-"),
-   ];
+/// Hands a closed page's or panel's text box entities to the boxes drawn
+/// next: a reopened one counts up from the plugin's next id, so these keys
+/// never come back.
+///
+/// `sections` numbers the boxes a plugin's own sections drew and `nodes`
+/// those a wasm page's tree drew, which a panel and a modal count
+/// differently. A page that drew neither kind passes None for it, since the
+/// two counters overlap and a key from the wrong space would hand away
+/// another page's live boxes.
+pub fn recycle_fields(sections: Option<u64>, nodes: Option<u64>) {
+   let prefixes: Vec<String> = sections
+      .map(|page| format!("sunbird-page-{page}-"))
+      .into_iter()
+      .chain(nodes.map(|page| format!("sunbird-tree-{page}-")))
+      .collect();
+   if prefixes.is_empty() {
+      return;
+   }
    let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
    let mut free = FREE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
    fields.retain(|id, field| {
@@ -1443,6 +1453,13 @@ pub fn begin_panel_actions(panel: u64) {
 /// Drops a closed panel's table.
 pub fn forget_panel_actions(panel: u64) {
    panel_actions().remove(&panel);
+}
+
+/// Drops every table but `open`'s, for a frame that knows which panels the
+/// list holds: a panel closed while a render was under way can have its
+/// table registered into again after [`forget_panel_actions`] took it.
+pub fn retain_panel_actions(open: &[u64]) {
+   panel_actions().retain(|panel, _| open.contains(panel));
 }
 
 fn register_modal_action(action: ModalAction) -> u64 {

@@ -1066,12 +1066,16 @@ impl Platform for Desktop {
          return Err(UiRefusal::NotFoundInThisBuild);
       }
       let dismissed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-         PAGES
+         // Its nodes are keyed by the modal instance drawing them, which is
+         // what this map holds.
+         let shown = PAGES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
-         modal::recycle_sliders(id);
-         modal::recycle_fields(id);
+         if let Some(shown) = shown {
+            modal::recycle_sliders(shown);
+            modal::recycle_fields(None, Some(shown));
+         }
          phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed);
       });
       let shown = modal::open_page_closing(page_modal(id, page, true), Some(dismissed));
@@ -1110,9 +1114,9 @@ impl Platform for Desktop {
          .remove(&id);
       if let Some(shown) = shown {
          modal::close_page(shown);
+         modal::recycle_sliders(shown);
+         modal::recycle_fields(None, Some(shown));
       }
-      modal::recycle_sliders(id);
-      modal::recycle_fields(id);
    }
 
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {

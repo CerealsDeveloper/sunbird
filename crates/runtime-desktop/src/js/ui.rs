@@ -1959,16 +1959,26 @@ fn open_page<'js>(
    )?;
    register_sections(ctx, page_id, plugin, new_buttons, new_controls);
 
-   let modal_id = modal::open_page(PageModalSpec {
-      title,
-      sections,
-      frames,
-   });
+   // Its text boxes go back on the free list whichever way it closes: the
+   // user's own cross reports here, the handle's `close` below does it
+   // itself. A page's sections are keyed by the id this plugin's page
+   // counter gave, and a JS page draws no wasm nodes.
+   let dismissed: Arc<dyn Fn() + Send + Sync> =
+      Arc::new(move || modal::recycle_fields(Some(page_id), None));
+   let modal_id = modal::open_page_closing(
+      PageModalSpec {
+         title,
+         sections,
+         frames,
+      },
+      Some(dismissed),
+   );
    let obj = Object::new(ctx.clone())?;
    obj.set(
       "close",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
          modal::close_page(modal_id);
+         modal::recycle_fields(Some(page_id), None);
          if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
             registry
                .page_buttons
