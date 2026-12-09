@@ -1964,7 +1964,7 @@ fn open_page<'js>(
    // itself. A page's sections are keyed by the id this plugin's page
    // counter gave, and a JS page draws no wasm nodes.
    let dismissed: Arc<dyn Fn() + Send + Sync> =
-      Arc::new(move || modal::recycle_fields(Some(page_id), None));
+      Arc::new(move || modal::recycle_page_later(Some(page_id), &[]));
    let modal_id = modal::open_page_closing(
       PageModalSpec {
          title,
@@ -1978,7 +1978,7 @@ fn open_page<'js>(
       "close",
       Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
          modal::close_page(modal_id);
-         modal::recycle_fields(Some(page_id), None);
+         modal::recycle_page_later(Some(page_id), &[]);
          if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
             registry
                .page_buttons

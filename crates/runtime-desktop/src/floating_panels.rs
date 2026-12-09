@@ -385,16 +385,16 @@ pub fn close(id: u64) -> bool {
 }
 
 /// Hands a closed panel's text boxes and slider states to the ones drawn
-/// next. A wasm panel's are keyed by the nodes its tree drew and a JS
-/// panel's by the sections the plugin numbered, and the two counters
-/// overlap, so only the kind that drew them is named.
+/// next. Its header's nodes are keyed by the page it is drawn outside a
+/// modal as, its body by the wasm page's own id or, for a JS panel, by the
+/// sections the plugin numbered. Only the spaces it drew in are named, since
+/// the counters overlap and a stray key would free another page's boxes.
 fn recycle(id: u64, wasm: bool) {
-   let page = crate::modal::page_outside_modal(id);
-   if wasm {
+   let header = crate::modal::page_outside_modal(id);
+   let nodes: &[u64] = if wasm { &[id, header] } else { &[header] };
+   crate::modal::recycle_fields((!wasm).then_some(id), nodes);
+   for &page in nodes {
       crate::modal::recycle_sliders(page);
-      crate::modal::recycle_fields(None, Some(page));
-   } else {
-      crate::modal::recycle_fields(Some(id), None);
    }
    crate::modal::forget_panel_actions(id);
 }
