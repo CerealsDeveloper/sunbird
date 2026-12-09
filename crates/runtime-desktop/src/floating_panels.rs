@@ -601,8 +601,11 @@ pub fn cancel_drag() {
 
 /// Starts dragging `panel` from where the pointer is now.
 fn begin_drag(panel: u64) {
-   // A thumb under the pointer moves instead of the whole panel.
-   if crate::slider::sliding() {
+   // A thumb under the pointer moves instead of the whole panel, a slider's
+   // and a scrollbar's alike. Both cancel this drag from their own press, but
+   // the card hears that press after they do, so it has to refuse as well or
+   // the panel would follow the pointer with the thumb.
+   if crate::slider::sliding() || crate::scrollbar::dragging() {
       return;
    }
    // So does one of Discord's own controls, which took this press on its way
