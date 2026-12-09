@@ -183,6 +183,8 @@ interface ui {
    record floating-panel {
       title: string,
       /// Window-relative pixels of its top-left corner. The host picks a corner without them.
+      /// A corner is kept as it was asked for and drawn inside the window, below the strip
+      /// Discord's own titlebar drags by and far enough in that the card stays grabbable.
       at: option<tuple<f32, f32>>,
       /// Open collapsed to its header.
       minimized: bool,

@@ -50,6 +50,11 @@ const PADDING: f32 = 12.0;
 const MINIMIZED_WIDTH: f32 = 180.0;
 /// How much of a panel stays reachable when it is dragged past an edge.
 const KEEP_VISIBLE: f32 = 48.0;
+/// The strip at the top of Discord's window that its own titlebar claims from
+/// the window manager. A press there moves Discord's window and never reaches
+/// our overlay, so a card whose header sat inside it could not be grabbed
+/// again: no panel is drawn above this line.
+const TITLEBAR: f32 = 35.0;
 /// The header's height: its controls' line, taller than the title's.
 const HEADER_LINE: f32 = 20.0;
 const BODY_GAP: f32 = 10.0;
@@ -428,7 +433,8 @@ fn bounded_width(chrome: &Chrome, px: f32) -> f32 {
 }
 
 /// Holds a corner inside Discord's window: `hold` of the card on the right,
-/// so a narrowed window slides a card in rather than cutting it off, and
+/// so a narrowed window slides a card in rather than cutting it off,
+/// [`TITLEBAR`] at the top, which Discord's window drag owns, and
 /// [`KEEP_VISIBLE`] at the bottom, where how tall a card is drawn is its
 /// content's business. Drawing a panel, starting a drag and ending one all
 /// go through this; the corner a plugin asked for is kept as it was. The
@@ -439,7 +445,7 @@ fn clamp(at: (f32, f32), hold: f32) -> (f32, f32) {
       .unwrap_or((f32::MAX, f32::MAX));
    (
       at.0.max(0.0).min((width - hold).max(0.0)),
-      at.1.max(0.0).min((height - KEEP_VISIBLE).max(0.0)),
+      at.1.clamp(TITLEBAR, (height - KEEP_VISIBLE).max(TITLEBAR)),
    )
 }
 
