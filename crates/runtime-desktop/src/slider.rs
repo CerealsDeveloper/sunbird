@@ -101,6 +101,15 @@ pub struct Grab {
    pub on_slide: OnSlide,
 }
 
+/// A press on a plain track, away from its thumb. GPUI hands a listener no
+/// position, so where on the track a press landed is which slice of it took
+/// the press: the thumb's own grab, and the middle of that slice.
+#[derive(Clone, Copy)]
+pub struct Click {
+   pub grab:     usize,
+   pub fraction: f32,
+}
+
 struct Slide {
    grab: Grab,
    /// Pointer x when the press landed.
@@ -114,19 +123,34 @@ struct Slide {
 }
 
 static GRABS: Mutex<Vec<Grab>> = Mutex::new(Vec::new());
+static CLICKS: Mutex<Vec<Click>> = Mutex::new(Vec::new());
 static SLIDE: Mutex<Option<Slide>> = Mutex::new(None);
 
 fn grabs() -> MutexGuard<'static, Vec<Grab>> {
    GRABS.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn clicks() -> MutexGuard<'static, Vec<Click>> {
+   CLICKS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn slide() -> MutexGuard<'static, Option<Slide>> {
    SLIDE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Drops last frame's thumbs, like the page actions they are drawn beside.
+/// Drops last frame's thumbs and track slices, like the page actions they
+/// are drawn beside.
 pub fn clear_grabs() {
    grabs().clear();
+   clicks().clear();
+}
+
+/// Registers a slice of a track this frame drew, whose index rides in its
+/// listener's data pointer the way a thumb's does.
+pub fn add_click(click: Click) -> usize {
+   let mut clicks = clicks();
+   clicks.push(click);
+   clicks.len() - 1
 }
 
 /// Registers a thumb this frame drew and returns its index, which rides in
@@ -161,6 +185,51 @@ pub fn start(index: usize) {
    crate::floating_panels::cancel_drag();
    // Nothing else repaints while the pointer sits on a page, so the first
    // frame of the drag has to be asked for here.
+   crate::modal::refresh_overlays();
+}
+
+/// Moves a plain track's thumb to where a press on the track landed, and
+/// holds it as a drag, so a press that turns into one carries on from there
+/// instead of pulling the thumb back to where it was.
+pub fn jump(index: usize) {
+   let clicks = clicks();
+   let found = clicks.get(index).copied();
+   drop(clicks);
+   let Some(click) = found else {
+      return;
+   };
+   let grabs = grabs();
+   let found = grabs.get(click.grab).cloned();
+   drop(grabs);
+   // Both ends of a range would answer a press on the track with no way to
+   // say which one the hand meant, so only a plain track jumps.
+   let Some(grab) = found.filter(|grab| !grab.range) else {
+      return;
+   };
+   let fraction = click.fraction.clamp(0.0, 1.0);
+   let landed = (grab.snap)(fraction);
+   let at = (landed, landed);
+   let was = (grab.low, grab.high);
+   let report = Arc::clone(&grab.on_slide);
+   let pointer = phoenix_ui_desktop::pointer();
+   *slide() = Some(Slide {
+      from: pointer.map_or(0.0, |at| at.x),
+      grab: Grab {
+         low: fraction,
+         ..grab
+      },
+      at,
+      sent: at,
+      // With no pointer to follow there is nothing to drag, so the press is
+      // the whole of it and the value only holds for the settle.
+      done: pointer.is_none().then(Instant::now),
+   });
+   if at != was {
+      crate::modal::page_work(move || report(at.0, at.1));
+   }
+   // A press on the track reached the card under it as well, which would
+   // drag the whole floating panel along with the thumb.
+   crate::floating_panels::cancel_drag();
    crate::modal::refresh_overlays();
 }
 
