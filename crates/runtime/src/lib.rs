@@ -114,6 +114,7 @@ pub use platform::{
    TapModifiers,
    TextStyle,
    ThemeInfo,
+   TrackAccent,
    Tweak,
    UiRefusal,
    WasmAction,

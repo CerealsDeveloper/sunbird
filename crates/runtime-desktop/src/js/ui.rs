@@ -29,6 +29,7 @@ use phoenix_runtime::{
    PageNode,
    Space,
    TextStyle,
+   TrackAccent,
    arguments::Input,
    discord::RequestAction,
    js::{
@@ -1591,12 +1592,19 @@ fn page_sections<'js>(
                   new_controls.push((at, ControlKind::Track, func));
                }
                let snap: crate::slider::Snap = Arc::new(move |at| scale.snapped(at));
+               // Sunbird draws this track itself, so it follows the theme
+               // unless the plugin asks for the blue a hosted slider keeps.
+               let accent = match sec.get::<_, Option<String>>("accent")?.as_deref() {
+                  Some("discord") => TrackAccent::Discord,
+                  _ => TrackAccent::Theme,
+               };
                if kind == "slider" {
                   let value = sec.get::<_, Option<f32>>("value")?.unwrap_or(scale.min);
                   sections.push(ModalSection::Slider {
                      title:    sec_title,
                      readout,
                      value:    scale.to_fraction(value),
+                     accent,
                      snap,
                      on_slide: Arc::new(move |low, _| {
                         let low = scale.to_value(low);
@@ -1611,6 +1619,7 @@ fn page_sections<'js>(
                      readout,
                      low:      scale.to_fraction(low),
                      high:     scale.to_fraction(high),
+                     accent,
                      snap,
                      on_slide: Arc::new(move |low, high| {
                         let (low, high) = (scale.to_value(low), scale.to_value(high));

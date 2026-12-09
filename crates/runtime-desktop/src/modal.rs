@@ -55,6 +55,7 @@ use phoenix_runtime::{
    SelectEntry,
    SliderMark,
    TextStyle,
+   TrackAccent,
    highlight::{
       self,
       JsonKind,
@@ -241,6 +242,9 @@ pub enum ModalSection {
       /// Drawn at the row's right end, like a percentage.
       readout:  Option<String>,
       value:    f32,
+      /// Which colour its filled part and thumb take, since Sunbird draws
+      /// this track rather than taking one of Discord's components.
+      accent:   TrackAccent,
       snap:     crate::slider::Snap,
       on_slide: crate::slider::OnSlide,
    },
@@ -251,6 +255,7 @@ pub enum ModalSection {
       readout:  Option<String>,
       low:      f32,
       high:     f32,
+      accent:   TrackAccent,
       snap:     crate::slider::Snap,
       on_slide: crate::slider::OnSlide,
    },
@@ -3681,6 +3686,7 @@ fn build_page_body(
             title,
             readout,
             value,
+            accent,
             snap,
             on_slide,
          } => {
@@ -3692,6 +3698,7 @@ fn build_page_body(
                readout: readout.as_deref(),
                low: *value,
                high: *value,
+               accent: *accent,
                snap,
                range: false,
                width: width.within(frame.max_width),
@@ -3704,6 +3711,7 @@ fn build_page_body(
             readout,
             low,
             high,
+            accent,
             snap,
             on_slide,
          } => {
@@ -3715,6 +3723,7 @@ fn build_page_body(
                readout: readout.as_deref(),
                low: *low,
                high: *high,
+               accent: *accent,
                snap,
                range: true,
                width: width.within(frame.max_width),
@@ -4228,6 +4237,7 @@ impl Tree<'_> {
             step,
             low,
             high,
+            accent,
          } => {
             let scale = crate::slider::Scale {
                min:  *min,
@@ -4249,6 +4259,7 @@ impl Tree<'_> {
                readout:  None,
                low:      scale.to_fraction(*low),
                high:     scale.to_fraction(*high),
+               accent:   *accent,
                snap:     &snap,
                range:    true,
                // How wide a node is drawn is its parent's business, and a
@@ -4701,6 +4712,7 @@ struct SliderRow<'a> {
    readout:  Option<&'a str>,
    low:      f32,
    high:     f32,
+   accent:   TrackAccent,
    snap:     &'a crate::slider::Snap,
    range:    bool,
    width:    BodyWidth,
@@ -4745,6 +4757,10 @@ fn push_section(body: RawDiv, mut section: RawDiv, frame: SectionFrame) -> RawDi
 /// pulls it back mid-drag.
 fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
    let pal = crate::mana_theme::sunbird_palette();
+   let fill = match row.accent {
+      TrackAccent::Theme => pal.accent,
+      TrackAccent::Discord => crate::mana_theme::DISCORD_BRAND,
+   };
    let (low, high) =
       crate::slider::live(row.page, row.section, row.node).unwrap_or((row.low, row.high));
    let (low, high) = (low.clamp(0.0, 1.0), high.clamp(0.0, 1.0));
@@ -4784,11 +4800,14 @@ fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
       s.length(s.at.size[1], gpui_px(THUMB_PX));
    });
    let (start, span) = if row.range { (low, high - low) } else { (0.0, low) };
-   track = gpui::push_div(track, rail(0.0, 1.0, false, &pal)?);
-   track = gpui::push_div(track, rail(start, span, true, &pal)?);
-   track = gpui::push_div(track, thumb(row, crate::slider::Thumb::Low, (low, high), &pal)?);
+   track = gpui::push_div(track, rail(0.0, 1.0, false, &pal, fill)?);
+   track = gpui::push_div(track, rail(start, span, true, &pal, fill)?);
+   track = gpui::push_div(track, thumb(row, crate::slider::Thumb::Low, (low, high), &pal, fill)?);
    if row.range {
-      track = gpui::push_div(track, thumb(row, crate::slider::Thumb::High, (low, high), &pal)?);
+      track = gpui::push_div(
+         track,
+         thumb(row, crate::slider::Thumb::High, (low, high), &pal, fill)?,
+      );
    }
    block = gpui::push_div(block, track);
    Some(block)
@@ -4801,6 +4820,7 @@ fn rail(
    span: f32,
    filled: bool,
    pal: &crate::mana_theme::SunbirdPalette,
+   fill: phoenix_themes::Color,
 ) -> Option<RawDiv> {
    let mut part = gpui::raw_div()?;
    gpui::style_div(&mut part, |s| {
@@ -4811,7 +4831,7 @@ fn rail(
       s.length(s.at.size[1], gpui_px(TRACK_PX));
       s.lengths(&s.at.corner_radii, gpui_px(TRACK_PX / 2.0));
       s.solid_background(if filled {
-         crate::mana_theme::color_to_hsla(pal.accent, None)
+         crate::mana_theme::color_to_hsla(fill, None)
       } else {
          crate::mana_theme::color_to_hsla(pal.border, Some(0.5))
       });
@@ -4830,6 +4850,7 @@ fn thumb(
    // than from the spec the plugin has yet to catch up with.
    drawn: (f32, f32),
    pal: &crate::mana_theme::SunbirdPalette,
+   fill: phoenix_themes::Color,
 ) -> Option<RawDiv> {
    let (low, high) = drawn;
    let value = match which {
@@ -4859,7 +4880,7 @@ fn thumb(
       s.lengths(&s.at.border_widths, gpui_px(1.0));
       s.hsla(
          s.at.border_color,
-         crate::mana_theme::color_to_hsla(pal.accent, None),
+         crate::mana_theme::color_to_hsla(fill, None),
       );
       s.solid_background(crate::mana_theme::color_to_hsla(pal.text, None));
    });

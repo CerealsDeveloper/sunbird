@@ -30,6 +30,7 @@ use crate::{
    SliderMark,
    Space,
    TextStyle,
+   TrackAccent,
    WasmTab,
    wasm::{
       Guest,
@@ -238,11 +239,15 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
             .unwrap_or((range.low, range.high));
          let low = low.clamp(range.min, range.max);
          PageKind::Range {
-            min:  range.min,
-            max:  range.max,
-            step: range.step,
+            min:    range.min,
+            max:    range.max,
+            step:   range.step,
             low,
-            high: high.clamp(low, range.max),
+            high:   high.clamp(low, range.max),
+            accent: match range.accent {
+               ui::TrackAccent::Theme => TrackAccent::Theme,
+               ui::TrackAccent::Discord => TrackAccent::Discord,
+            },
          }
       },
       Made::Progress(progress) => {
