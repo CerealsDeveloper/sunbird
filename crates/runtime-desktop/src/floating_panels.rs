@@ -69,8 +69,10 @@ const ALIGN_CENTER: u8 = 4;
 /// modal is, so a plugin redraws by sending its sections again.
 struct FloatingPanel {
    id:        u64,
-   /// Which [`slot`] its scroll box draws under.
+   /// Which [`take_slot`] slot its scroll box draws under.
    slot:      u32,
+   /// A reused slot's scroll, which only the render may rewind.
+   rewind:    bool,
    /// The plugin that opened it, so unloading one takes its panels with it.
    owner:     String,
    spec:      PageModalSpec,
@@ -99,6 +101,7 @@ pub struct HeaderExtra {
 struct Drawn {
    id:        u64,
    slot:      u32,
+   rewind:    bool,
    spec:      PageModalSpec,
    at:        (f32, f32),
    minimized: bool,
@@ -129,6 +132,8 @@ static CONTROL_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
 const CONTROL_PRESS_WINDOW: Duration = Duration::from_millis(100);
 /// Whether [`pump_drag`] already has a thread forcing frames.
 static PUMPING: AtomicBool = AtomicBool::new(false);
+/// A drag's frame interval where frames have to be forced, near 60 Hz.
+const PUMP_TICK: Duration = Duration::from_millis(16);
 
 /// Closed panels' slots, which the next panel takes. A scroll box's element
 /// id is built from its panel's slot rather than its id: GPUI interns an
@@ -143,20 +148,18 @@ fn body_id(slot: u32) -> String {
    format!("sunbird-panel-{slot}")
 }
 
-fn take_slot() -> u32 {
+/// A slot and whether it was used before, since the box GPUI kept for it
+/// still holds the last panel's scroll. Rewinding it is the render's job:
+/// a panel can be opened from a section's callback, which runs off the UI
+/// thread, and the offset cell belongs to GPUI.
+fn take_slot() -> (u32, bool) {
    let taken = FREE_SLOTS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .pop();
-   taken.map_or_else(
-      || NEXT_SLOT.fetch_add(1, Ordering::Relaxed),
-      |slot| {
-         // The box GPUI kept for this slot still holds the last panel's
-         // scroll, so the new one would open part way down it.
-         crate::scrollbar::rewind(&body_id(slot));
-         slot
-      },
-   )
+   taken.map_or_else(|| (NEXT_SLOT.fetch_add(1, Ordering::Relaxed), false), |slot| {
+      (slot, true)
+   })
 }
 
 fn give_slot(slot: u32) {
@@ -165,8 +168,6 @@ fn give_slot(slot: u32) {
       .unwrap_or_else(PoisonError::into_inner)
       .push(slot);
 }
-/// A drag's frame interval where frames have to be forced, near 60 Hz.
-const PUMP_TICK: Duration = Duration::from_millis(16);
 
 /// Whether a panel is open at all, which the shared page press handlers ask
 /// before they answer with no modal on screen.
@@ -264,9 +265,11 @@ fn default_max_height() -> f32 {
 /// numbers the buttons and fields its sections draw. A panel is drawn by
 /// Discord's own render, so this never has to run on the UI thread.
 pub fn open(id: u64, owner: &str, spec: PageModalSpec, look: Look) {
+   let (slot, rewind) = take_slot();
    panels().push(FloatingPanel {
       id,
-      slot: take_slot(),
+      slot,
+      rewind,
       owner: owner.to_owned(),
       spec,
       at: look.at,
@@ -377,6 +380,7 @@ pub fn close(id: u64) -> bool {
       drag().take_if(|drag| drag.panel == id);
       crate::modal::recycle_sliders(id);
       crate::modal::recycle_fields(id);
+      crate::modal::forget_panel_actions(id);
       crate::modal::refresh_overlays();
    }
    closed
@@ -401,6 +405,7 @@ pub fn close_owner(owner: &str) {
       for id in gone {
          crate::modal::recycle_sliders(id);
          crate::modal::recycle_fields(id);
+         crate::modal::forget_panel_actions(id);
       }
       crate::modal::refresh_overlays();
    }
@@ -481,8 +486,11 @@ fn body_cap(panel: &Drawn) -> f32 {
 fn body_width(panel: &Drawn) -> crate::modal::BodyWidth {
    // Through the card's bounds, so a `maxWidth` that narrows the card
    // narrows a track inside it by as much and a drag lands where it was
-   // drawn.
-   let inner = |px: f32| (bounded_width(&panel.chrome, px) - PADDING - PADDING).max(1.0);
+   // drawn. A scrolling body is narrower again by the bar's strip, which
+   // `scrollbar::bar` pads the column it wraps by.
+   let strip = crate::scrollbar::gutter(&body_id(panel.slot));
+   let inner =
+      |px: f32| (bounded_width(&panel.chrome, px) - PADDING - PADDING - strip).max(1.0);
    match panel.chrome.width {
       Width::Default => crate::modal::BodyWidth::Known(inner(WIDTH)),
       Width::Fixed(px) => crate::modal::BodyWidth::Known(inner(px)),
@@ -641,7 +649,7 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    let dragging = step_drag();
    let scrolling = crate::scrollbar::step();
    let drawn: Vec<Drawn> = panels()
-      .iter()
+      .iter_mut()
       .map(|panel| {
          Drawn {
             id:        panel.id,
@@ -651,6 +659,9 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             // again puts the panel back out where it was left.
             at:        clamp(panel.at, held_width(panel)),
             slot:      panel.slot,
+            // Taken here, inside the render, so the rewind below happens on
+            // the UI thread and only once.
+            rewind:    std::mem::take(&mut panel.rewind),
             minimized: panel.minimized,
             chrome:    panel.chrome,
             header:    panel.header.clone(),
@@ -674,6 +685,9 @@ pub unsafe fn build(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
    crate::pointer_track::track(&mut stack);
    crate::pointer_track::track_window(&mut stack);
    for panel in drawn {
+      // Its actions are registered again below, in the order they were, so
+      // a press from the frame before still runs its own.
+      crate::modal::begin_panel_actions(panel.id);
       // SAFETY: the render's live window and app, as supplied by the caller.
       if let Some(card) = unsafe { panel_card(&panel, window, app) }
          && let Some(frame) = place(card, panel.at)
@@ -787,6 +801,9 @@ unsafe fn panel_card(panel: &Drawn, window: *mut c_void, app: *mut c_void) -> Op
       // scroll, since GPUI hands a scroll to every box under the pointer
       // and only an occluding hitbox would stop the one behind.
       let scroll = body_id(panel.slot);
+      if panel.rewind {
+         crate::scrollbar::rewind(&scroll);
+      }
       let mut body = crate::modal::scrollable(body, &scroll, body_cap(panel));
       gpui::style_div(&mut body, |s| {
          // The card's cap is what holds a panel inside the window, so the

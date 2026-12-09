@@ -8,6 +8,7 @@
 //! overlays.
 
 use std::{
+   cell::Cell,
    collections::{
       BTreeSet,
       HashMap,
@@ -1249,7 +1250,14 @@ fn ensure_page_field(
       taken
    };
    let entity = match recycled {
-      Some(entity) => entity,
+      Some(entity) => {
+         // The box keeps the placeholder it was built with, which is the one
+         // the last section to use it asked for.
+         // SAFETY: called from a GPUI callback with a live `app`, and a
+         // recycled entity is still in its entity map.
+         unsafe { write_placeholder(app, &entity, placeholder) };
+         entity
+      },
       // SAFETY: called from a GPUI callback with live `app` and `window`.
       None => unsafe { new_field_entity(app, window, multiline, placeholder) }?,
    };
@@ -1381,11 +1389,76 @@ fn start_frame() {
    crate::slider::clear_grabs();
 }
 
-/// An action id's low half is its place in its frame's table, the high half
-/// the generation that registered it.
+/// An action id's low half is its place in a table, the high half the
+/// generation that registered it, or the panel that owns it under
+/// [`PANEL_ACTION`].
 const ACTION_INDEX: u64 = 0xFFFF_FFFF;
+/// Marks an id as a panel's, held in [`PANEL_ACTIONS`] instead of a frame's
+/// table. The same bit [`page_outside_modal`] sets, in its own space.
+const PANEL_ACTION: u64 = 1 << 63;
+/// The largest panel id an action id can carry beside its index.
+const PANEL_ID_MAX: u64 = 0x7FFF_FFFF;
+
+/// Every open panel's actions, by panel id. A panel's buttons outlive the
+/// frame they were drawn in, since GPUI can replay the workspace frame
+/// without rebuilding the overlay and Settings renders open frames of their
+/// own, so these are kept until the panel is drawn again or closes.
+static PANEL_ACTIONS: LazyLock<Mutex<HashMap<u64, Vec<ModalAction>>>> =
+   LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn panel_actions() -> MutexGuard<'static, HashMap<u64, Vec<ModalAction>>> {
+   PANEL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+thread_local! {
+   /// The page whose table takes what is registered right now, set for the
+   /// length of a panel's draw. Only the GPUI thread draws, so a thread of
+   /// its own is enough.
+   static ACTION_PAGE: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Puts every action registered while it lives in `page`'s own table, and
+/// restores whatever scope it interrupted.
+struct ActionScope(Option<u64>);
+
+impl Drop for ActionScope {
+   fn drop(&mut self) {
+      ACTION_PAGE.with(|at| at.set(self.0));
+   }
+}
+
+fn scope_actions(page: u64) -> ActionScope {
+   ActionScope(ACTION_PAGE.with(|at| at.replace(Some(page))))
+}
+
+/// Empties `panel`'s table, which its own draw fills again in the same
+/// order, so an id from the frame before still names the control it was
+/// drawn for. Called once per panel per frame, before it is drawn.
+pub fn begin_panel_actions(panel: u64) {
+   if let Some(list) = panel_actions().get_mut(&panel) {
+      list.clear();
+   }
+}
+
+/// Drops a closed panel's table.
+pub fn forget_panel_actions(panel: u64) {
+   panel_actions().remove(&panel);
+}
 
 fn register_modal_action(action: ModalAction) -> u64 {
+   let panel = ACTION_PAGE
+      .with(Cell::get)
+      .filter(|page| page & PANEL_ACTION != 0)
+      .map(|page| page & !PANEL_ACTION)
+      .filter(|panel| *panel <= PANEL_ID_MAX);
+   if let Some(panel) = panel {
+      let mut held = panel_actions();
+      let list = held.entry(panel).or_default();
+      let index = list.len() as u64;
+      list.push(action);
+      drop(held);
+      return PANEL_ACTION | panel << 32 | (index & ACTION_INDEX);
+   }
    let mut actions = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
    let index = actions.live.len() as u64;
    actions.live.push(action);
@@ -1393,6 +1466,11 @@ fn register_modal_action(action: ModalAction) -> u64 {
 }
 
 fn lookup_modal_action(id: u64) -> Option<ModalAction> {
+   if id & PANEL_ACTION != 0 {
+      let panel = id >> 32 & PANEL_ID_MAX;
+      let index = usize::try_from(id & ACTION_INDEX).ok()?;
+      return panel_actions().get(&panel)?.get(index).cloned();
+   }
    let actions = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
    let generation = id >> 32;
    let list = if generation == actions.generation {
@@ -2799,6 +2877,38 @@ unsafe fn release_shared_string(tf: &TextFieldSymbols, ss: SharedString) {
    }
 }
 
+/// Writes `placeholder` into the box's own slots, which is where a build
+/// with [`Placeholders::Field`] keeps it.
+///
+/// # Safety
+///
+/// Called on the GPUI main thread with a live `app` and an `entity` still in
+/// its entity map.
+unsafe fn write_placeholder(app: *mut c_void, entity: &RawEntity, placeholder: &'static str) {
+   let Some(tf) = FIELD_SYM.get() else {
+      return;
+   };
+   let Placeholders::Field(slots) = tf.layout.placeholders else {
+      return;
+   };
+   // SAFETY: the caller's live `app` and mapped `entity`; a null or sentinel
+   // field pointer is left alone. Every placeholder written here is static,
+   // so overwriting the last one frees nothing.
+   unsafe {
+      let field = field_ptr(app, entity);
+      if field.is_null() || field as usize == 1 {
+         return;
+      }
+      for slot in slots {
+         field
+            .cast::<u8>()
+            .add(slot)
+            .cast::<SharedString>()
+            .write_unaligned(SharedString::from_static(placeholder));
+      }
+   }
+}
+
 /// A new single-line or multi-line `Entity<FieldState>` showing
 /// `placeholder` while empty.
 unsafe fn new_field_entity(
@@ -2821,19 +2931,7 @@ unsafe fn new_field_entity(
          (tf.cx_new_single)(out.as_mut_ptr(), app, window);
       }
       let ent = out.assume_init();
-      let field = field_ptr(app, &ent);
-      if !field.is_null()
-         && field as usize != 1
-         && let Placeholders::Field(slots) = tf.layout.placeholders
-      {
-         for slot in slots {
-            field
-               .cast::<u8>()
-               .add(slot)
-               .cast::<SharedString>()
-               .write_unaligned(SharedString::from_static(placeholder));
-         }
-      }
+      write_placeholder(app, &ent, placeholder);
       ent
    };
    Some(ent)
@@ -3554,6 +3652,7 @@ pub unsafe fn draw_page_body(
    window: *mut c_void,
    app: *mut c_void,
 ) -> Option<RawDiv> {
+   let _scope = scope_actions(page);
    build_page_body(MODAL_SYM.get()?, spec, page, width, window, app)
 }
 
@@ -3573,6 +3672,7 @@ pub unsafe fn draw_page_nodes(
    window: *mut c_void,
    app: *mut c_void,
 ) -> Option<RawDiv> {
+   let _scope = scope_actions(page);
    Tree {
       msym: MODAL_SYM.get()?,
       page,

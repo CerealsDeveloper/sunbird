@@ -105,6 +105,27 @@ pub fn dragging() -> bool {
    drag().is_some()
 }
 
+/// The strip a drawn bar keeps clear of the box with element id `id`, which
+/// a caller mapping pointer travel onto a track inside that box has to leave
+/// out of its span. Zero where the box does not overflow, since then no
+/// strip is kept and the content is as wide as the card allows.
+pub fn gutter(id: &str) -> f32 {
+   let Some(&layout) = LAYOUT.get() else {
+      return 0.0;
+   };
+   let held = bars();
+   let bar = held
+      .by_id
+      .get(id)
+      .and_then(|&index| held.all.get(index).copied());
+   drop(held);
+   // The same measurement `bar` draws from, so both agree within a frame.
+   let shown = bar
+      .and_then(|bar| travel(layout, bar))
+      .is_some_and(|at| at.overflow > WORTH_IT);
+   if shown { GUTTER } else { 0.0 }
+}
+
 /// What the last frame measured of a box, in the points GPUI lays out in.
 #[derive(Clone, Copy)]
 struct Travel {
@@ -237,6 +258,10 @@ pub fn bar(mut div: RawDiv, id: &str) -> RawDiv {
    gpui::style_div(&mut over, |s| {
       s.length(s.at.size[0], gpui::W_FULL);
       s.length(s.at.padding[1], gpui_px(GUTTER));
+      // It gives way with the box it wraps, or its own content height would
+      // hold a capped parent open and the box would never scroll.
+      s.length(s.at.min_size[1], gpui_px(0.0));
+      s.float(s.at.flex_shrink, 1.0);
    });
    gpui::push_div(gpui::push_div(over, div), thumb)
 }
