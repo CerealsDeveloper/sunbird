@@ -1659,7 +1659,10 @@ declare namespace Phoenix {
     /// the panel alone. False once the panel is closed.
     setHeader(items?: PanelHeaderItem[] | null): boolean;
     /// Moves its top-left corner, in window points, kept far enough inside Discord's own
-    /// window that a corner stays grabbable.
+    /// window that a corner stays grabbable and below Discord's titlebar, whose own drag
+    /// would otherwise take every press on the panel's header. The corner asked for is
+    /// remembered as it was given, so a panel held inside a small window goes where it
+    /// belongs once the window is big enough.
     move(x: number, y: number): boolean;
     /// Collapses it to its header, or opens it again. False once it is closed.
     minimize(minimized: boolean): boolean;
@@ -1882,7 +1885,8 @@ declare namespace Phoenix {
     /// Shows a floating panel over Discord's own window, drawn from the same sections as
     /// `openPage`, dragged by its header and minimized or closed from it. Desktop only, and a
     /// floating panel closes with the plugin that opened it. `x` and `y` are the window-relative points
-    /// of its top-left corner.
+    /// of its top-left corner, held inside the window the way `move` describes, so a position
+    /// saved from `onMove` can be handed straight back here however the window has changed.
     showFloatingPanel(options: FloatingPanelChrome & {
       title?: string;
       sections: PageSection[];
