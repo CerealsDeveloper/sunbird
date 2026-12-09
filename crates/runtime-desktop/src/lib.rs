@@ -52,6 +52,8 @@ mod health;
 mod holds;
 mod icons;
 mod js;
+#[cfg(target_os = "macos")]
+mod krisp;
 mod located;
 mod looks;
 pub mod mana_theme;
@@ -537,6 +539,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
    feature("window_frames", || frames::install(&ix));
    feature("os_redraw", || Os::install(&image, &ix));
+   #[cfg(target_os = "macos")]
+   feature("krisp", || krisp::install(&image));
    #[cfg(target_os = "linux")]
    feature("shortcuts", shortcuts::linux::install);
    let walked = located::get("registry::gateway", || {
