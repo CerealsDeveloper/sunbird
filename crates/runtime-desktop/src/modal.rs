@@ -4907,18 +4907,37 @@ fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
       }
       s.length(s.at.size[1], gpui_px(THUMB_PX));
    });
+   // Where the thumbs travel, held half a thumb clear of each end of the
+   // track: a thumb hangs off its value by half its width, so one at either
+   // extreme would be drawn outside the track and clipped by the body it
+   // scrolls in.
+   let mut lane = gpui::raw_div()?;
+   gpui::style_div(&mut lane, |s| {
+      s.set(s.at.position, POSITION_ABSOLUTE);
+      s.length(s.at.inset[0], gpui_px(0.0));
+      s.length(s.at.inset[1], gpui_px(THUMB_PX / 2.0));
+      s.length(s.at.inset[3], gpui_px(THUMB_PX / 2.0));
+      s.length(s.at.size[1], gpui_px(THUMB_PX));
+   });
    let (start, span) = if row.range { (low, high - low) } else { (0.0, low) };
-   track = gpui::push_div(track, rail(0.0, 1.0, false, &pal, fill)?);
-   track = gpui::push_div(track, rail(start, span, true, &pal, fill)?);
-   track = gpui::push_div(track, thumb(row, crate::slider::Thumb::Low, (low, high), &pal, fill)?);
+   lane = gpui::push_div(lane, rail(0.0, 1.0, false, &pal, fill)?);
+   lane = gpui::push_div(lane, rail(start, span, true, &pal, fill)?);
+   lane = gpui::push_div(lane, thumb(row, crate::slider::Thumb::Low, (low, high), &pal, fill)?);
    if row.range {
-      track = gpui::push_div(
-         track,
+      lane = gpui::push_div(
+         lane,
          thumb(row, crate::slider::Thumb::High, (low, high), &pal, fill)?,
       );
    }
+   track = gpui::push_div(track, lane);
    block = gpui::push_div(block, track);
    Some(block)
+}
+
+/// How many pixels a thumb travels: the body's width less the half thumb
+/// held clear at each end, which is what a drag maps pointer travel against.
+fn lane_px(width: BodyWidth) -> f32 {
+   (width.px() - THUMB_PX).max(1.0)
 }
 
 /// A piece of the track from `start` spanning `span`, both fractions of its
@@ -4971,7 +4990,7 @@ fn thumb(
       node:     row.node,
       thumb:    which,
       range:    row.range,
-      span:     row.width.px().max(1.0),
+      span:     lane_px(row.width),
       snap:     Arc::clone(row.snap),
       low,
       high,
