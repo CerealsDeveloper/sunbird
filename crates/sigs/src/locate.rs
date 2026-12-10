@@ -1277,13 +1277,19 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          mana_theme::scene_draw(ix).and_then(|found| {
+            let entry = if found.entry == found.draw {
+               "draw".to_owned()
+            } else {
+               hookable(ix, found.entry)?
+            };
+            let offset =
+               |at: Option<usize>| at.map_or_else(|| "off".to_owned(), |at| format!("+{at:#x}"));
             Ok(format!(
-               "draw {}, quads +{:#x}, shadows {}",
+               "draw {}, entry {entry}, quads +{:#x}, shadows {}, clips {}",
                hookable(ix, found.draw)?,
                found.quads,
-               found
-                  .shadows
-                  .map_or_else(|| "off".to_owned(), |at| format!("+{at:#x}"))
+               offset(found.shadows),
+               offset(found.clips),
             ))
          })
       },

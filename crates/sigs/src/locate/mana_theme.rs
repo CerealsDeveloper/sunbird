@@ -30,6 +30,7 @@ use crate::{
       Value,
       flow::{
          Val,
+         follow,
          walk,
       },
    },
@@ -911,13 +912,26 @@ fn decode_eq_layout(
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SceneDraw {
    /// `WgpuRenderer::draw` (Linux), `DirectXRenderer::draw` (Windows), or
-   /// `MetalRenderer::draw` (macOS), taking `(renderer, scene, ...)`.
+   /// `MetalRenderer::draw` (macOS), taking `(renderer, scene, ...)`. On
+   /// Windows builds that track damage it draws one damaged rect, and `entry`
+   /// calls it once per rect.
    pub draw:    usize,
+   /// Where the draw ending in `draw` starts, taking `&Scene` in the same
+   /// argument. Phoenix's Windows renderer diffs the scene against the last
+   /// frame and cuts background quads around the opaque quads above them
+   /// before it calls `draw`, so geometry must change here for both to see
+   /// it. Elsewhere it is `draw`.
+   pub entry:   usize,
    /// Byte offset of `Vec<Quad>` (`cap`, `ptr`, `len`) inside `gpui::Scene`.
    pub quads:   usize,
    /// Byte offset of `Vec<Shadow>` inside `gpui::Scene`, where the binary
    /// names it in its scene-size panic and confirms the `Shadow` layout.
    pub shadows: Option<usize>,
+   /// Byte offset of Discord's `Vec` of rounded clip shapes inside the scene,
+   /// 64-byte `[bounds, radii, bounds, radii]` entries a primitive names by
+   /// index. Only Phoenix's Windows renderer has them.
+   #[serde(default)]
+   pub clips:   Option<usize>,
 }
 
 /// Locates the GPUI renderer's `draw(&mut self, scene: &Scene)` and
@@ -1019,9 +1033,33 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
          draw.start
       ));
    }
+   if !strides_quads(ix, &draw, quads) {
+      return Err("renderer draw never scales quad indices by 160 bytes".to_owned());
+   }
+   verify_quad_layout(ix)?;
+   let shadows = shadows.filter(|&at| {
+      isize::try_from(at + 8).is_ok_and(|ptr| reads(&[ptr, ptr + 8])) && shadow_layout_confirmed(ix)
+   });
+   let (entry, clips) = if matches!(ix.isa, Isa::X86_64 { win64: true }) {
+      (scene_entry(ix, draw, scene_arg), clip_shapes(ix, &draw))
+   } else {
+      (draw.start, None)
+   };
+   Ok(SceneDraw {
+      draw: draw.start,
+      entry,
+      quads,
+      shadows,
+      clips,
+   })
+}
+
+/// Whether `draw` or one of its direct callees scales quad indices by
+/// `size_of::<Quad>()`.
+fn strides_quads(ix: &Index<'_>, draw: &Func<'_>, quads: usize) -> bool {
    let mut candidates = draw.calls();
    candidates.push(draw.start);
-   let strided = candidates.into_iter().any(|addr| {
+   candidates.into_iter().any(|addr| {
       let Ok(func) = ix.func(addr) else {
          return false;
       };
@@ -1032,19 +1070,109 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
       ix.image
          .read(func.start, func.end - func.start)
          .is_some_and(|body| has_x64_quad_stride(body, func.start as u64))
-   });
-   if !strided {
-      return Err("renderer draw never scales quad indices by 160 bytes".to_owned());
-   }
-   verify_quad_layout(ix)?;
-   let shadows = shadows.filter(|&at| {
-      isize::try_from(at + 8).is_ok_and(|ptr| reads(&[ptr, ptr + 8])) && shadow_layout_confirmed(ix)
-   });
-   Ok(SceneDraw {
-      draw: draw.start,
-      quads,
-      shadows,
    })
+}
+
+/// The scene's clip shapes, from the constant buffer upload `draw` reaches
+/// through one of its callees: it caps the scene's transforms at 1024 entries
+/// and its clip shapes at 256, the arrays its shaders declare, reading each
+/// `Vec`'s `len` from the `&Scene` it takes and the clips' `ptr` beside it.
+fn clip_shapes(ix: &Index<'_>, draw: &Func<'_>) -> Option<usize> {
+   const TRANSFORMS: u64 = 0x400;
+   const CLIPS: u64 = 0x100;
+   let mut uploads = draw
+      .calls()
+      .into_iter()
+      .filter_map(|callee| ix.func(callee).ok())
+      .flat_map(|callee| callee.calls())
+      .collect::<Vec<_>>();
+   uploads.sort_unstable();
+   uploads.dedup();
+   let mut found = Vec::new();
+   for func in uploads.into_iter().filter_map(|at| ix.func(at).ok()) {
+      let steps = func.steps();
+      for arg in (0..4).filter_map(|n| ix.isa.arg(n)) {
+         let capped = capped_fields(ix.isa, &steps, arg);
+         let len = |cap| {
+            capped
+               .iter()
+               .filter(move |&&(_, c)| c == Some(cap))
+               .map(|&(at, _)| at)
+         };
+         if len(TRANSFORMS).next().is_none() {
+            continue;
+         }
+         let ptr_read = |at: usize| capped.iter().any(|&(read, _)| read + 8 == at);
+         found.extend(
+            len(CLIPS)
+               .filter(|&at| ptr_read(at))
+               .filter_map(|at| at.checked_sub(0x10)),
+         );
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   one("Scene clip shapes", &found).ok()
+}
+
+/// Every word `steps` load from `[arg + offset]`, with the bound a `cmp` right
+/// after the load holds it to.
+fn capped_fields(isa: Isa, steps: &[Step], arg: Reg) -> Vec<(usize, Option<u64>)> {
+   let mut loads = Vec::new();
+   follow(isa, steps, arg, |step, holds| {
+      if let Op::Load {
+         reg,
+         base,
+         offset,
+         size: 8,
+      } = step.op
+         && holds(base)
+         && let Ok(offset) = usize::try_from(offset)
+      {
+         loads.push((step.at, reg, offset));
+      }
+   });
+   loads
+      .into_iter()
+      .map(|(at, reg, offset)| {
+         let mut next = steps.iter().skip_while(|step| step.at <= at).take(2);
+         let cap = next.find_map(|step| {
+            match step.op {
+               Op::Cmp { reg: cmp, value } if cmp == reg => Some(value),
+               _ => None,
+            }
+         });
+         (offset, cap)
+      })
+      .collect()
+}
+
+/// Climbs from `draw` through its callers while exactly one of them hands it
+/// the `&Scene` it got itself, in the same register. On 2.0.100825 that is the
+/// per-frame half of `DirectXRenderer::draw`, then `DirectXRenderer::draw`,
+/// then the window's `draw`, which only a vtable calls.
+fn scene_entry<'ix>(ix: &'ix Index<'ix>, draw: Func<'ix>, scene: Reg) -> usize {
+   let mut entry = draw;
+   // A longer chain is no longer the renderer's.
+   for _ in 0..6 {
+      let callers = entry.callers().filter(|caller| {
+         caller.start != entry.start && passes_arg(ix, caller, entry.start, scene)
+      });
+      let Ok(caller) = callers.one("scene draw caller") else {
+         break;
+      };
+      entry = caller;
+   }
+   entry.start
+}
+
+/// Whether `func` calls `callee` with its own `arg` still in that register.
+fn passes_arg(ix: &Index<'_>, func: &Func<'_>, callee: usize, arg: Reg) -> bool {
+   let mut passes = false;
+   follow(ix.isa, &func.steps(), arg, |step, holds| {
+      passes |= step.op == Op::Call(callee) && holds(arg);
+   });
+   passes
 }
 
 /// Whether `draw` or one of its direct callees reads `[scene + disp]` for one
@@ -1372,6 +1500,8 @@ fn scene_draw_metal(ix: &Index<'_>) -> Found<SceneDraw> {
    verify_quad_layout(ix)?;
    Ok(SceneDraw {
       draw: draw.start,
+      entry: draw.start,
+      clips: None,
       quads,
       shadows: None,
    })

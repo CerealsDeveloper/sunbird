@@ -57,6 +57,12 @@ const SHADOW: Layout = Layout {
    size:  112,
    radii: &[(24, 8), (88, 72)],
 };
+/// Discord's rounded clip shapes: an outer and an inner rounded rect, each
+/// `[x, y, w, h]` then corner radii.
+const CLIP: Layout = Layout {
+   size:  64,
+   radii: &[(16, 0), (48, 32)],
+};
 const MAX_PRIMITIVES: usize = 65_536;
 
 /// Restores every changed geometry field when `draw` returns (or unwinds),
@@ -144,7 +150,7 @@ unsafe fn scale_list(
    Some(())
 }
 
-/// Scales corner radii in `scene`'s quads and shadows when
+/// Scales corner radii in `scene`'s quads, shadows and clip shapes when
 /// `--radius-scale` is active and not `1.0`, returning a [`GeometryGuard`]
 /// that restores the original values on drop.
 ///
@@ -170,10 +176,35 @@ unsafe fn scale_scene_radii(scene: usize) -> Option<GeometryGuard> {
          if let Some(shadows) = found.shadows {
             scale_list(scene, shadows, &SHADOW, scale, &mut guard.saved);
          }
+         // Clipped primitives round with their parent quad, so its clip
+         // follows the quad's scaled corners.
+         if let Some(clips) = found.clips {
+            scale_list(scene, clips, &CLIP, scale, &mut guard.saved);
+         }
       }
    }))
    .ok()?;
    (!guard.saved.is_empty()).then_some(guard)
+}
+
+#[cfg(windows)]
+thread_local! {
+   /// The scene the draw entry hook scaled on this thread while it runs.
+   static SCALED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`scale_scene_radii`], unless the draw entry hook already scaled `scene`.
+///
+/// # Safety
+///
+/// As for [`scale_scene_radii`].
+#[cfg(windows)]
+unsafe fn scale_once(scene: usize) -> Option<GeometryGuard> {
+   if SCALED.get() == scene {
+      return None;
+   }
+   // SAFETY: forwarded from the caller.
+   unsafe { scale_scene_radii(scene) }
 }
 
 /// Linux `WgpuRenderer::draw` takes six integer registers (`rdi..r9` or
@@ -216,7 +247,8 @@ mod abi {
 }
 
 /// Windows `DirectXRenderer::draw` takes `(rcx, rdx, r8d)` or `(x0, x1, w2)`
-/// and returns a pointer-sized `Result` in `rax` or `x0`.
+/// and returns a pointer-sized `Result` in `rax` or `x0`. The draw entry
+/// takes `&Scene` in the same register and at most four register arguments.
 #[cfg(windows)]
 mod abi {
    use std::sync::OnceLock;
@@ -224,11 +256,19 @@ mod abi {
    pub type DrawFn = unsafe extern "C" fn(usize, usize, usize, usize) -> usize;
 
    static ORIG_DRAW: OnceLock<DrawFn> = OnceLock::new();
+   static ORIG_ENTRY: OnceLock<DrawFn> = OnceLock::new();
 
-   pub fn set_orig(trampoline: usize) {
-      // SAFETY: `trampoline` runs `DirectXRenderer::draw`'s displaced prologue.
-      let orig = unsafe { std::mem::transmute::<usize, DrawFn>(trampoline) };
-      let _ = ORIG_DRAW.set(orig);
+   fn trampoline(at: usize) -> DrawFn {
+      // SAFETY: `at` runs a hooked draw function's displaced prologue.
+      unsafe { std::mem::transmute::<usize, DrawFn>(at) }
+   }
+
+   pub fn set_orig(at: usize) {
+      let _ = ORIG_DRAW.set(trampoline(at));
+   }
+
+   pub fn set_entry_orig(at: usize) {
+      let _ = ORIG_ENTRY.set(trampoline(at));
    }
 
    pub unsafe extern "C" fn draw_detour(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
@@ -236,10 +276,24 @@ mod abi {
          return 0;
       };
       // SAFETY: `a1` (`rdx`) is `&Scene`; `_guard` restores radii on exit.
-      let _guard = unsafe { super::scale_scene_radii(a1) };
+      let _guard = unsafe { super::scale_once(a1) };
       let _draw = super::NativeDraw::enter(a0);
       // SAFETY: forwarding Win64 register arguments to `orig`.
       unsafe { orig(a0, a1, a2, a3) }
+   }
+
+   pub unsafe extern "C" fn entry_detour(a0: usize, a1: usize, a2: usize, a3: usize) -> usize {
+      let Some(orig) = ORIG_ENTRY.get().copied() else {
+         return 0;
+      };
+      // SAFETY: `a1` (`rdx`) is `&Scene`; `_guard` restores radii on exit,
+      // after `SCALED` is put back.
+      let _guard = unsafe { super::scale_scene_radii(a1) };
+      let outer = super::SCALED.replace(a1);
+      // SAFETY: forwarding Win64 register arguments to `orig`.
+      let ret = unsafe { orig(a0, a1, a2, a3) };
+      super::SCALED.set(outer);
+      ret
    }
 }
 
@@ -295,6 +349,21 @@ pub(super) fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>
       },
       Err(err) => log::warn!("desktop themes: hooking renderer draw: {err}"),
    }
+   #[cfg(windows)]
+   if found.entry != found.draw {
+      // SAFETY: as above. Until this hook is in, `draw` scales the scene
+      // itself.
+      match unsafe { image.hook_entry(found.entry, abi::entry_detour as *const () as usize) } {
+         Ok(trampoline) => {
+            abi::set_entry_orig(trampoline);
+            log::info!(
+               "desktop themes: scaling radii from draw entry @ {:#x}",
+               found.entry
+            );
+         },
+         Err(err) => log::warn!("desktop themes: hooking renderer draw entry: {err}"),
+      }
+   }
 }
 
 #[cfg(not(any(x86_desktop, arm64_desktop)))]
@@ -308,11 +377,31 @@ mod tests {
          write4,
       },
       radius::{
+         CLIP,
          GeometryGuard,
          QUAD,
          scale_list,
       },
    };
+
+   #[test]
+   fn clip_shapes_follow_the_scaled_card() {
+      // An Active Now card header's clip, one pixel inside the card's 16px
+      // corners, with no inner shape.
+      let mut clip = [0.0_f32; 16];
+      clip[..8].copy_from_slice(&[2158.0, 707.0, 385.0, 134.0, 15.0, 15.0, 15.0, 15.0]);
+      let original = clip;
+      let header = [1, clip.as_mut_ptr() as usize, 1];
+      let mut guard = GeometryGuard { saved: Vec::new() };
+      // SAFETY: the header describes one aligned 64-byte clip shape that stays
+      // live through guard drop.
+      unsafe { scale_list(header.as_ptr() as usize, 0, &CLIP, 2.0, &mut guard.saved) }.unwrap();
+      assert_eq!(clip[4..8], [30.0; 4]);
+      assert_eq!(clip[..4], original[..4]);
+      assert_eq!(clip[8..], original[8..]);
+      drop(guard);
+      assert_eq!(clip, original);
+   }
 
    #[repr(align(4))]
    #[derive(Clone, Debug, PartialEq)]
