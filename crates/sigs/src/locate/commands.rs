@@ -1100,17 +1100,17 @@ pub fn builtin_analytics(ix: &Index<'_>, lookup: &BuiltinLookup) -> Found<Callee
       .enumerate()
       .filter(|(_, step)| matches!(step.op, Op::Addr { target, .. } if locations.contains(&target)))
       .filter_map(|(at, _)| {
-         steps[at..].iter().enumerate().find_map(|(after, step)| {
+         steps[at..].iter().find_map(|step| {
             match step.op {
-               Op::Call(callee) => Some((callee, at + after)),
+               Op::Call(callee) => Some(callee),
                _ => None,
             }
          })
       })
       .collect::<Vec<_>>();
    sites.sort_unstable();
-   sites.dedup_by_key(|&mut (callee, _)| callee);
-   let [(used, call)] = sites[..] else {
+   sites.dedup();
+   let [used] = sites[..] else {
       return Err(format!(
          "the built-in command analytics pass {SLASH_UI:?} to {} functions",
          sites.len()
@@ -1125,54 +1125,8 @@ pub fn builtin_analytics(ix: &Index<'_>, lookup: &BuiltinLookup) -> Found<Callee
    }) {
       return Err(format!("{used:#x} sends no application_command_used"));
    }
-   let func = ix.func(used)?;
-   let passed = call_arity(ix, &steps[..call]);
-   let read = crate::locate::stack_arity(ix, &func).unwrap_or(passed);
-   if passed != USED_ARITY || read > USED_ARITY {
-      return Err(format!(
-         "{used:#x} is passed {passed} arguments and reads {read}"
-      ));
-   }
-   Ok(Callee::of(ix, &func))
-}
-
-/// How many arguments the call ending `before` passes: the highest argument
-/// register set since the last call, plus Win64's stack slots past the home
-/// space.
-fn call_arity(ix: &Index<'_>, before: &[Step]) -> usize {
-   const HOME: isize = 0x20;
-   let start = before
-      .iter()
-      .rposition(|step| matches!(step.op, Op::Call(_)))
-      .map_or(0, |at| at + 1);
-   let window = &before[start..];
-   let registers = (0..8)
-      .map_while(|n| ix.isa.arg(n).map(|reg| (n, reg)))
-      .filter(|&(_, reg)| window.iter().any(|step| step.writes & 1 << reg != 0))
-      .map(|(n, _)| n + 1)
-      .max()
-      .unwrap_or(0);
-   if ix.isa != (Isa::X86_64 { win64: true }) {
-      return registers;
-   }
-   let slots = window
-      .iter()
-      .filter_map(|step| {
-         match step.op {
-            Op::Store { base, offset, .. } if base == ix.isa.sp() => Some(offset),
-            _ => None,
-         }
-      })
-      .collect::<std::collections::HashSet<_>>();
-   let stacked = (0..USED_ARITY)
-      .map_while(|slot| isize::try_from(slot).ok())
-      .take_while(|&slot| slots.contains(&(HOME + slot * 8)))
-      .count();
-   if stacked == 0 {
-      registers
-   } else {
-      registers.max(4) + stacked
-   }
+   at_most(ix, used, USED_ARITY, "analytics tracker")?;
+   Ok(Callee::of(ix, &ix.func(used)?))
 }
 
 /// How the `/` list sections the built-ins.
