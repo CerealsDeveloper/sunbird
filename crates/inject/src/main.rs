@@ -487,6 +487,21 @@ mod windows {
       Ok(Some(PathBuf::from(dir)))
    }
 
+   /// Whether `args` hand the launcher a DLL: a dev run, which installs
+   /// nothing, so it starts the saved Discord like the installed launcher.
+   fn dev_run(args: &[OsString]) -> bool {
+      args
+         .iter()
+         .take_while(|arg| *arg != "--")
+         .any(|arg| is_dll(arg))
+   }
+
+   fn is_dll(arg: &OsStr) -> bool {
+      Path::new(arg)
+         .extension()
+         .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+   }
+
    /// Where the launcher saves the Discord install it starts.
    const DISCORD_FILE: &str = "discord.txt";
 
@@ -791,7 +806,10 @@ mod windows {
          uninstall(&local, &home, asked_app.as_deref());
          return Ok(());
       }
-      let installing = !same_file(&env::current_exe()?, &home.join("sunbird.exe"));
+      let args: Vec<OsString> = args.collect();
+      let installing =
+         !dev_run(&args) && !same_file(&env::current_exe()?, &home.join("sunbird.exe"));
+      let mut args = args.into_iter().peekable();
       let Some(app) = discord_app(&local, &home, asked_app, installing) else {
          return Ok(());
       };
@@ -803,11 +821,7 @@ mod windows {
          no_runtime = true;
       }
       let exe = phoenix_exe(&app)?;
-      let explicit = args.next_if(|arg| {
-         Path::new(arg)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
-      });
+      let explicit = args.next_if(|arg| is_dll(arg));
       while args
          .next_if(|arg| arg == "--no-runtime" || arg == "--gate-only")
          .is_some()
