@@ -1758,9 +1758,12 @@ pub fn windows_restart_script(image: &Image<'_>) -> Found<usize> {
    )
 }
 
-/// The `ClientAccessGate` read the runtime makes answer "no gate". The
-/// blocked page calls the `signed_in && access(..) != 2` stub, whose first
-/// call is the read, and then the read itself.
+/// The `ClientAccessGate` read the runtime makes answer "no gate".
+///
+/// The blocked page calls the `signed_in && access(..) != 2` stub, whose first
+/// call is the read, and then the read itself. Builds since 2.0.101334 inline
+/// the stub's `!= 2` test into the page, leaving the read as the call whose
+/// result the page compares with 2; [`gate_read_by_cmp`] catches that form.
 pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
    const STUB: usize = 64;
 
@@ -1778,7 +1781,52 @@ pub fn access_gate<'ix>(ix: &'ix Index<'ix>) -> Found<Func<'ix>> {
       })
       .collect::<Vec<Func<'ix>>>();
 
+   crate::one("access gate read", &reads).or_else(|_| gate_read_by_cmp(ix, &page))
+}
+
+/// The gate read where the `access(..) != 2` test is inlined into the page:
+/// the page's own call whose returned value the next `cmp` tests against 2. The
+/// read answers the gate enum in the return register, which x86-64 compares
+/// directly (`cmp al, 2`); arm64 first masks it into another register (`and w,
+/// w0, #0xff`), so [`zero_extend`] follows that register into the `cmp`.
+fn gate_read_by_cmp<'ix>(ix: &'ix Index<'ix>, page: &Func<'ix>) -> Found<Func<'ix>> {
+   let ret = ix.isa.ret();
+   let steps = page.steps();
+   let mut reads = steps
+      .iter()
+      .enumerate()
+      .filter_map(|(at, step)| {
+         let Op::Call(target) = step.op else {
+            return None;
+         };
+         let next = steps.get(at + 1)?;
+         let tested = match zero_extend(next) {
+            Some((dst, src)) if src == ret => {
+               matches!(steps.get(at + 2)?.op, Op::Cmp { reg, value: 2 } if reg == dst)
+            },
+            _ => matches!(next.op, Op::Cmp { reg, value: 2 } if reg == ret),
+         };
+         tested.then(|| ix.func(target).ok()).flatten()
+      })
+      .collect::<Vec<Func<'ix>>>();
+   reads.sort_unstable_by_key(|func| func.start);
+   reads.dedup_by_key(|func| func.start);
+
    crate::one("access gate read", &reads)
+}
+
+/// `(dst, src)` of an arm64 `and wd, wn, #0xff`, the byte zero-extension the
+/// compiler puts between the gate read and the `cmp`. x86-64 compares the
+/// return register directly, so this matches arm64 only.
+fn zero_extend(step: &Step) -> Option<(Reg, Reg)> {
+   let Native::Arm64(Insn::Other(word)) = step.native else {
+      return None;
+   };
+   // AND (immediate), 32-bit, N=0 immr=0 imms=7: the `#0xff` byte mask.
+   if word & 0xFFFF_FC00 != 0x1200_1C00 {
+      return None;
+   }
+   Some((u8::try_from(word & 0x1F).ok()?, u8::try_from((word >> 5) & 0x1F).ok()?))
 }
 
 /// `mov w0, #2; ret`, the access read answering "no gate".
