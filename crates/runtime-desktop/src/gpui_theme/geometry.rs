@@ -1,7 +1,8 @@
 //! GPUI splits a rounded quad into an optional square fill and up to four edge
-//! strips. Their masks fit the original radius. When the radius grows, drawing
-//! one rounded strip across the visible partition keeps both fill and outline
-//! on the new curve.
+//! strips. Their masks fit the original radius. When the radius grows, the
+//! pieces are split again for the new radius, so both fill and outline follow
+//! the new curve. Merging them into one rounded piece and emptying the rest
+//! instead left white boxes around controls on Windows.
 
 pub(super) const QUAD_SIZE: usize = 160;
 const MAX_RADIUS: f32 = 64.0;
@@ -76,8 +77,7 @@ impl Rect {
 
 struct Partition {
    count: usize,
-   strip: usize,
-   clip:  Rect,
+   masks: [Rect; 5],
 }
 
 /// GPUI's `Window::largest_border_interior` includes one pixel for
@@ -143,13 +143,12 @@ fn partition(quads: &[u8], scale: f32) -> Option<Partition> {
       return None;
    }
    let filled = has_background(shape)?;
-   let regions = [
-      inner,
-      Rect::corners(bounds.left, bounds.top, bounds.right, inner.top),
-      Rect::corners(bounds.left, inner.bottom, bounds.right, bounds.bottom),
-      Rect::corners(bounds.left, inner.top, inner.left, inner.bottom),
-      Rect::corners(inner.right, inner.top, bounds.right, inner.bottom),
-   ];
+   let scaled = border_interior(bounds, scaled_radii(read4(shape, 8), radii, scale), widths);
+   if scaled.is_empty() || !scaled.xywh().into_iter().all(f32::is_finite) {
+      return None;
+   }
+   let resplit = regions(bounds, scaled);
+   let regions = regions(bounds, inner);
    let mut masks = [bounds; 5];
    let mut count = 0;
    for (i, quad) in quads.as_chunks::<QUAD_SIZE>().0.iter().take(5).enumerate() {
@@ -181,6 +180,7 @@ fn partition(quads: &[u8], scale: f32) -> Option<Partition> {
       }
       let mut next = 0;
       let mut valid = true;
+      let mut pieces = [0; 5];
       for (i, region) in regions.iter().enumerate().skip(usize::from(!filled)) {
          let visible = region.intersect(clip);
          if visible.is_empty() {
@@ -190,21 +190,49 @@ fn partition(quads: &[u8], scale: f32) -> Option<Partition> {
             valid = false;
             break;
          }
+         pieces[next] = i;
          next += 1;
       }
-      if valid && next == count {
-         return Some(Partition {
-            count,
-            clip,
-            strip: usize::from(center),
-         });
+      if !valid || next != count {
+         continue;
       }
+      // Split the same visible area the way GPUI would for the scaled radii,
+      // piece for piece. A clip that exposes a region no piece drew keeps the
+      // original split.
+      let mut split = [bounds; 5];
+      let mut next = 0;
+      for (i, region) in resplit.iter().enumerate().skip(usize::from(!filled)) {
+         let visible = region.intersect(clip);
+         if visible.is_empty() {
+            continue;
+         }
+         if next == count || pieces[next] != i {
+            return None;
+         }
+         split[next] = visible;
+         next += 1;
+      }
+      return (next == count).then_some(Partition {
+         count,
+         masks: split,
+      });
    }
    None
 }
 
-/// Draws each recognized partition once, within the bounds of its visible
-/// masks.
+/// GPUI's pieces of a quad around `inner`: the square fill, then the top,
+/// bottom, left and right strips.
+const fn regions(bounds: Rect, inner: Rect) -> [Rect; 5] {
+   [
+      inner,
+      Rect::corners(bounds.left, bounds.top, bounds.right, inner.top),
+      Rect::corners(bounds.left, inner.bottom, bounds.right, bounds.bottom),
+      Rect::corners(bounds.left, inner.top, inner.left, inner.bottom),
+      Rect::corners(inner.right, inner.top, bounds.right, inner.bottom),
+   ]
+}
+
+/// Splits each recognized partition again for its scaled radii.
 pub(super) fn repair_quad_partitions(
    quads: &mut [u8],
    scale: f32,
@@ -216,15 +244,10 @@ pub(super) fn repair_quad_partitions(
          offset += QUAD_SIZE;
          continue;
       };
-      for i in 0..group.count {
+      for (i, mask) in group.masks[..group.count].iter().enumerate() {
          let at = offset + i * QUAD_SIZE + 24;
          save(at, read4(quads, at));
-         let mask = if i == group.strip {
-            group.clip.xywh()
-         } else {
-            [0.0; 4]
-         };
-         write4(quads, at, mask);
+         write4(quads, at, mask.xywh());
       }
       offset += group.count * QUAD_SIZE;
    }

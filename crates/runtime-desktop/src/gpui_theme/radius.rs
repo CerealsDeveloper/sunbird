@@ -355,6 +355,60 @@ mod tests {
       assert_eq!(quads, original);
    }
 
+   // A Sunbird dialog's 1px outline over a transparent fill at its native 12px
+   // radius, as GPUI split it on Windows.
+   const CARD: [f32; 4] = [189.0, 277.0, 680.0, 340.0];
+   const OUTLINE: [[f32; 4]; 4] = [
+      [189.0, 277.0, 680.0, 3.161_316],
+      [189.0, 613.838_7, 680.0, 3.161_316],
+      [189.0, 280.161_3, 8.080_658, 333.677_37],
+      [860.919_4, 280.161_3, 8.080_566, 333.677_37],
+   ];
+
+   #[test]
+   fn doubled_outline_keeps_its_strips_off_the_card() {
+      let mut quads = OUTLINE.map(|mask| {
+         let mut quad = piece(mask, 12.0);
+         write4(&mut quad.0, 8, CARD);
+         write4(&mut quad.0, 112, [
+            0.65,
+            0.046_296_295,
+            0.576_470_6,
+            0.121_568_63,
+         ]);
+         write4(&mut quad.0, 144, [1.0; 4]);
+         quad
+      });
+      draw(&mut quads, 2.0, |quads| {
+         let masks = quads
+            .iter()
+            .map(|quad| read4(&quad.0, 24))
+            .collect::<Vec<_>>();
+         let covers = |px: f32, py: f32| {
+            masks
+               .iter()
+               .any(|&[x, y, w, h]| (x..x + w).contains(&px) && (y..y + h).contains(&py))
+         };
+         assert!(
+            masks.iter().all(|&[_, _, w, h]| w > 0.0 && h > 0.0),
+            "an outline strip was emptied: {masks:?}"
+         );
+         assert!(
+            !covers(529.0, 447.0),
+            "an outline strip spans the card: {masks:?}"
+         );
+         assert!(
+            covers(200.5, 279.5) && covers(190.5, 290.5),
+            "the outline lost its doubled corner: {masks:?}"
+         );
+         assert!(
+            quads
+               .iter()
+               .all(|quad| read4(&quad.0, 128).map(f32::to_bits) == [24.0_f32.to_bits(); 4])
+         );
+      });
+   }
+
    #[test]
    fn doubled_tab_radius_cuts_the_corner_out_of_the_fill() {
       let mut quads = FILL.map(|(mask, radius)| {
