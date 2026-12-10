@@ -93,11 +93,12 @@ case $home in
 esac
 
 # Builds up to 0.1.0.2498 are com.discord.DesktopGpui. Package 2.0.2 took
-# Electron Discord's ids (com.hnc.DiscordDevelopment and its siblings), so
-# Electron's framework is what tells the two apart.
+# Electron Discord's ids (com.hnc.DiscordDevelopment and its siblings), as
+# does Discord's bootstrap-only installer app.
 is_phoenix() {
    [ -f "$1/Contents/Info.plist" ] || return 1
    [ -d "$1/Contents/Frameworks/Electron Framework.framework" ] && return 1
+   [ -f "$1/Contents/Helpers/updater_bootstrap" ] && return 1
    case $(/usr/bin/plutil -extract CFBundleIdentifier raw "$1/Contents/Info.plist" 2>/dev/null) in
       com.discord.DesktopGpui | com.hnc.Discord*) return 0 ;;
    esac
@@ -112,15 +113,22 @@ if [ -n "$discord" ] && ! is_phoenix "$discord"; then
    exit 1
 fi
 if [ -z "$discord" ]; then
-   # Every Discord Phoenix found, each once: each channel's app (Stable, PTB,
-   # Canary, Development) where installers put it, install-discord.sh's
-   # folder included, then Spotlight, which finds one wherever it was moved or
-   # renamed.
+   # Discord's in-app installer puts its versioned bundles in Application
+   # Support, where discovery must also work without a Spotlight index.
    found=$(
       {
          for dir in /Applications "$HOME/Applications" "$HOME/Applications/Discord Phoenix"; do
             for name in "Discord Phoenix" Discord "Discord PTB" "Discord Canary" "Discord Development"; do
                echo "$dir/$name.app"
+            done
+         done
+         for root in "${DISCORD_USER_DATA_DIR:-}" "$HOME/Library/Application Support"; do
+            [ -n "$root" ] || continue
+            for channel_dir in discord discordcanary discordptb discorddevelopment; do
+               for build in "$root/$channel_dir"/phoenix-[0-9]*.[0-9]*.[0-9]*; do
+                  case ${build##*/phoenix-} in *[!0-9.]* | *.*.*.*) continue ;; esac
+                  printf '%s\n' "$build"/*.app
+               done
             done
          done
          /usr/bin/mdfind "kMDItemCFBundleIdentifier == 'com.discord.DesktopGpui' || kMDItemCFBundleIdentifier == 'com.hnc.Discord*'"
@@ -180,7 +188,7 @@ if [ -z "$discord" ]; then
 fi
 if [ -z "$discord" ]; then
    cat >&2 <<EOF
-Couldn't find Discord Phoenix in /Applications, ~/Applications or Spotlight.
+Couldn't find Discord Phoenix in /Applications, ~/Applications, Discord's data folders or Spotlight.
 
 Install Discord Phoenix, then run this again, with its path if it lives
 somewhere else:

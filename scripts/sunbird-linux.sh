@@ -91,8 +91,8 @@ if [ -n "$discord" ] && [ ! -f "$discord" ]; then
    exit 1
 fi
 if [ -z "$discord" ]; then
-   # Every Discord Phoenix found, each once: on PATH (package 2.0.2 renamed the
-   # executable), in install-discord.sh's folder, then AppImages, newest first.
+   # The official launcher installs Phoenix next to its other builds in the
+   # channel's config folder, even when the launcher itself is in /usr/bin.
    opt=$HOME/.local/opt/discord-phoenix/bin
    found=$(
       {
@@ -102,6 +102,20 @@ if [ -z "$discord" ]; then
          ls -t "$PWD"/*[Dd]iscord*.AppImage "$HOME"/Applications/*[Dd]iscord*.AppImage \
             "$HOME"/AppImages/*[Dd]iscord*.AppImage "$HOME"/Downloads/*[Dd]iscord*.AppImage \
             "$HOME"/Desktop/*[Dd]iscord*.AppImage || true
+         for root in "${DISCORD_USER_DATA_DIR:-}" "${XDG_CONFIG_HOME:-}" "$HOME/.config"; do
+            [ -n "$root" ] || continue
+            for channel_dir in discord discordcanary discordptb discorddevelopment; do
+               for build in "$root/$channel_dir"/phoenix-[0-9]*.[0-9]*.[0-9]*; do
+                  case ${build##*/phoenix-} in *[!0-9.]* | *.*.*.*) continue ;; esac
+                  for exe in bin/discord-phoenix bin/DiscordDevelopment \
+                     Discord DiscordCanary DiscordPTB DiscordDevelopment; do
+                     [ -f "$build/$exe" ] && [ -x "$build/$exe" ] || continue
+                     printf '%s\n' "$build/$exe"
+                     break
+                  done
+               done
+            done
+         done
       } 2>/dev/null | while IFS= read -r path; do
          [ ! -f "$path" ] || realpath "$path"
       done | awk '!seen[$0]++'
@@ -151,8 +165,9 @@ fi
 if [ -z "$discord" ]; then
    cat >&2 <<EOF
 Couldn't find Discord Phoenix. Looked for discord-phoenix and DiscordDevelopment
-on PATH and in ~/.local/opt/discord-phoenix, and for a Discord AppImage in $PWD,
-~/Applications, ~/AppImages, ~/Downloads and ~/Desktop.
+on PATH and in ~/.local/opt/discord-phoenix, for in-app installs in Discord's
+config folders, and for a Discord AppImage in $PWD, ~/Applications, ~/AppImages,
+~/Downloads and ~/Desktop.
 
 Download Discord Phoenix's AppImage, then run this again with its path:
   $script /path/to/discord-desktop.AppImage

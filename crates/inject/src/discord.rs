@@ -79,17 +79,29 @@ pub fn app_in(dir: &Path) -> Option<PathBuf> {
    }
 }
 
-/// Every Phoenix install directly under `local` or `local\Programs` (where
-/// `install-discord.sh` puts one), the official installer's first.
+/// Phoenix installs under `local` and `local\Programs`, including each
+/// channel's `phoenix-<version>` directories. The official install comes first.
 pub fn installs(local: &Path) -> Vec<PathBuf> {
    let mut found: Vec<PathBuf> = app_in(&local.join("DiscordPhoenix")).into_iter().collect();
    for root in [local.to_owned(), local.join("Programs")] {
-      let Ok(entries) = fs::read_dir(&root) else { continue };
+      let Ok(entries) = fs::read_dir(&root) else {
+         continue;
+      };
       for entry in entries.flatten() {
-         if let Some(app) = app_in(&entry.path())
-            && !found.contains(&app)
-         {
-            found.push(app);
+         let dir = entry.path();
+         let versioned = fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+               let entry = entry.ok()?;
+               parts(entry.file_name().to_str()?.strip_prefix("phoenix-")?)?;
+               let app = entry.path();
+               phoenix(&app).map(|_| app)
+            });
+         for app in app_in(&dir).into_iter().chain(versioned) {
+            if !found.contains(&app) {
+               found.push(app);
+            }
          }
       }
    }
@@ -280,11 +292,30 @@ mod tests {
    #[test]
    fn finds_phoenix_installs_only() {
       let local = std::env::temp_dir().join(format!("sunbird-installs-{}", std::process::id()));
-      let official = local.join(r"DiscordPhoenix\app");
-      let script = local.join(r"Programs\Discord Phoenix");
-      let squirrel = local.join("Discord");
+      let official = local.join("DiscordPhoenix").join("app");
+      let script = local.join("Programs").join("Discord Phoenix");
+      let squirrel = local.join("DiscordCanary");
       let electron = squirrel.join("app-1.0.9200");
-      for dir in [&official, &script, &electron.join("resources")] {
+      let canary = squirrel.join("phoenix-2.0.101333");
+      let older_canary = squirrel.join("phoenix-2.0.100825");
+      let partial = squirrel.join("phoenix-2.0.101334.partial");
+      let development = local.join("DiscordDevelopment").join("phoenix-2.0.101056");
+      let stable = local.join("Discord").join("phoenix-2.0.100825");
+      let ptb = local
+         .join("Programs")
+         .join("DiscordPTB")
+         .join("phoenix-2.0.101056");
+      for dir in [
+         &official,
+         &script,
+         &electron,
+         &canary,
+         &older_canary,
+         &partial,
+         &development,
+         &stable,
+         &ptb,
+      ] {
          fs::create_dir_all(dir).unwrap();
       }
       for exe in [
@@ -292,14 +323,38 @@ mod tests {
          official.join("discord_media.exe"),
          script.join("DiscordDevelopment.exe"),
          script.join("discord-packaging.json"),
-         squirrel.join("Discord.exe"),
+         squirrel.join("DiscordCanary.exe"),
          squirrel.join("Update.exe"),
-         electron.join("Discord.exe"),
-         electron.join(r"resources\app.asar"),
+         electron.join("DiscordCanary.exe"),
+         canary.join("DiscordCanary.exe"),
+         canary.join("discord-packaging.json"),
+         older_canary.join("DiscordCanary.exe"),
+         older_canary.join("discord_media.exe"),
+         partial.join("DiscordCanary.exe"),
+         partial.join("discord_media.exe"),
+         development.join("DiscordDevelopment.exe"),
+         development.join("discord_media.exe"),
+         stable.join("Discord.exe"),
+         stable.join("discord_media.exe"),
+         ptb.join("DiscordPTB.exe"),
+         ptb.join("discord_media.exe"),
       ] {
          fs::write(exe, "").unwrap();
       }
-      assert_eq!(installs(&local), [official, script]);
+      let mut found = installs(&local);
+      assert_eq!(found.first(), Some(&official));
+      found.sort_unstable();
+      let mut expected = [
+         official,
+         script,
+         canary,
+         older_canary,
+         development,
+         stable,
+         ptb,
+      ];
+      expected.sort_unstable();
+      assert_eq!(found, expected);
       assert_eq!(phoenix(&electron), None);
       assert_eq!(phoenix(&squirrel), None);
       fs::remove_dir_all(local).unwrap();
