@@ -21,6 +21,7 @@ members  = [
   "game-activity-toggle",
   "gif-names",
   "gif-paste",
+  "gif-shuffle",
   "global-badges",
   "hide-composer-buttons",
   "member-count",

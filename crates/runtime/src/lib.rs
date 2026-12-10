@@ -46,6 +46,7 @@ mod atomic_file;
 pub mod console;
 pub mod debug;
 pub mod discord;
+pub mod favorites;
 pub mod fetch;
 pub mod gateway;
 pub mod highlight;

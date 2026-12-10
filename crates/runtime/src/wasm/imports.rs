@@ -1317,12 +1317,43 @@ async fn api(
    })
 }
 
+impl From<crate::favorites::FavoritesError> for discord::FavoritesError {
+   fn from(err: crate::favorites::FavoritesError) -> Self {
+      match err {
+         crate::favorites::FavoritesError::NoSession => Self::NoSessionYet,
+         crate::favorites::FavoritesError::Network => Self::Network,
+         crate::favorites::FavoritesError::Unreadable => Self::Unreadable,
+      }
+   }
+}
+
 impl<T: Send> discord::HostWithStore<T> for HasSelf<Guest> {
    async fn get(
       accessor: &Accessor<T, Self>,
       path: String,
    ) -> Result<discord::Response, discord::RequestError> {
       api(&owner(accessor), "GET", path, None).await
+   }
+
+   async fn favorite_gifs(
+      accessor: &Accessor<T, Self>,
+   ) -> Result<Vec<discord::FavoriteGif>, discord::FavoritesError> {
+      off_thread(&owner(accessor), || {
+         let gifs = crate::favorites::favorite_gifs()?;
+         Ok(gifs
+            .into_iter()
+            .map(|gif| {
+               discord::FavoriteGif {
+                  url:    gif.url,
+                  src:    gif.src,
+                  width:  gif.width,
+                  height: gif.height,
+               }
+            })
+            .collect())
+      })
+      .await
+      .ok_or(discord::FavoritesError::Network)?
    }
 }
 

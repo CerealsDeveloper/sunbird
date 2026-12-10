@@ -186,6 +186,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "gif-shuffle"
+version = "0.1.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "global-badges"
 version = "0.6.0"
 dependencies = [

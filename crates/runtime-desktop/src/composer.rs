@@ -634,7 +634,14 @@ pub mod buttons {
    ) {
       let _ = panic::catch_unwind(|| {
          if phase == modal::PHASE_BUBBLE && modal::hovered(hitbox, window) {
-            let _ = worker().send(data as u64);
+            let id = data as u64;
+            // GPUI draws the picker over the toast a press may raise, so it
+            // closes through Discord's own Ctrl+G, as `gif_menu` does.
+            #[cfg(any(x86_desktop, target_os = "macos"))]
+            if crate::gif_picker::holds(id) {
+               crate::gpui_shortcuts::press_after_input(b"g");
+            }
+            let _ = worker().send(id);
          }
       });
    }

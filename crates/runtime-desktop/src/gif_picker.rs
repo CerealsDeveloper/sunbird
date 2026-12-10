@@ -151,6 +151,15 @@ pub fn set_button(button: Button, menu: Vec<MenuEntry>) {
    accessories::invalidate_discord_windows();
 }
 
+/// Whether the plain button `id` sits in the picker. Rows with a menu are
+/// Discord's select, which keeps the picker open.
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub fn holds(id: u64) -> bool {
+   lock(&BUTTONS)
+      .iter()
+      .any(|entry| entry.button.id == id && entry.menu.is_empty())
+}
+
 /// Takes down whatever `id` names, if it is ours.
 pub fn remove(id: u64) {
    let mut buttons = lock(&BUTTONS);

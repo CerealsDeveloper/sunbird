@@ -1195,6 +1195,7 @@ dependencies = [
 name = "phoenix-runtime"
 version = "0.8.1"
 dependencies = [
+ "base64",
  "crc32fast",
  "flub",
  "futures",
