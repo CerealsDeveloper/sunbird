@@ -187,17 +187,32 @@ impl GatewayRegistry {
             if matches!(isa, Isa::Thumb2) { entry.handler & !1 } else { entry.handler }
          })
          .collect::<HashSet<usize>>();
-      for handler in handlers {
+      let mut sorted = handlers.iter().copied().collect::<Vec<usize>>();
+      sorted.sort_unstable();
+      for &handler in &handlers {
          let at = functions.partition_point(|&(start, _)| start <= handler);
-         let Some(&(start, end)) = at.checked_sub(1).map(|at| &functions[at]) else {
-            continue;
+         let listed = at.checked_sub(1).map(|at| functions[at]);
+         let steps = match listed {
+            Some((start, end)) if start == handler => op::decode(image, isa, start, end),
+            Some((_, end)) if end > handler => continue,
+            _ => {
+               // Android builds since 359206 list only the C++ functions in
+               // `.eh_frame_hdr`, so the next listed function or handler
+               // bounds the decode and the handler's own flow ends it.
+               let next_listed = functions.get(at).map_or(usize::MAX, |&(start, _)| start);
+               let next_handler = sorted
+                  .get(sorted.partition_point(|&start| start <= handler))
+                  .copied()
+                  .unwrap_or(usize::MAX);
+               let bound = next_listed
+                  .min(next_handler)
+                  .min(handler.saturating_add(LONGEST_UNLISTED));
+               flow_ended(op::decode(image, isa, handler, bound))
+            },
          };
-         if start != handler {
-            continue;
-         }
          // A handler that also returns an `Err` stores that tag too, so only
          // handlers storing one constant vote.
-         let mut words = stored_results(&op::decode(image, isa, start, end), isa).into_iter();
+         let mut words = stored_results(&steps, isa).into_iter();
          if let (Some(word), None) = (words.next(), words.next()) {
             *votes.entry(word).or_default() += 1;
          }
@@ -212,6 +227,32 @@ impl GatewayRegistry {
          [(word, _), ..] => Ok(word),
       }
    }
+}
+
+/// How far [`GatewayRegistry::ok_word`] decodes a handler no unwind entry
+/// bounds. The longest handler 359201 arm64's unwind table bounds is 6908
+/// bytes.
+const LONGEST_UNLISTED: usize = 64 * 1024;
+
+/// `steps` through the first `ret` or unconditional jump back or out of
+/// `steps` that no earlier branch reaches past, where a function without
+/// unwind bounds ends.
+fn flow_ended(mut steps: Vec<op::Step>) -> Vec<op::Step> {
+   let bound = steps.last().map_or(0, |step| step.at);
+   let mut reach = 0;
+   let end = steps.iter().position(|step| {
+      match step.op {
+         Op::Jump(target) if target <= step.at || target > bound => return step.at >= reach,
+         Op::Branch(target) | Op::Jump(target) => reach = reach.max(target),
+         Op::Ret => return step.at >= reach,
+         _ => {},
+      }
+      false
+   });
+   if let Some(end) = end {
+      steps.truncate(end + 1);
+   }
+   steps
 }
 
 /// The distinct pointer-sized constants `steps` store at offset 0 of the value

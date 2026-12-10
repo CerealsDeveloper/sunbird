@@ -1875,13 +1875,24 @@ impl Image<'_> {
 
    /// Whether an unwind table starts a function at `addr`. Linkers often put
    /// `.rodata` in the executable segment, so [`Image::is_code`] alone accepts
-   /// pointers to strings. Images without a search table fall back to it.
+   /// pointers to strings. Images without a search table fall back to it, and
+   /// so does code inside an `.eh_frame_hdr` table's span that no FDE covers:
+   /// Android builds since 359206 keep FDEs only for the C++ that unwinds.
    #[must_use]
    pub fn is_function(&self, addr: usize) -> bool {
       if self.function_starts.is_some() {
          return self.function_containing(addr) == Some(addr);
       }
       if self.arm_exidx.is_none() && self.eh_frame_hdr.is_none() && self.pdata.is_none() {
+         return self.is_code(addr);
+      }
+      if self.arm_exidx.is_none()
+         && self.pdata.is_none()
+         && self.function_bounds(addr).is_none()
+         && self
+            .eh_frame_span()
+            .is_some_and(|span| span.contains(&addr))
+      {
          return self.is_code(addr);
       }
       // Thumb code pointers carry bit 0, and `.ARM.exidx` holds the even start.
@@ -1952,6 +1963,14 @@ impl Image<'_> {
       let (start, fde) = self.eh_frame_entry(addr)?;
       let end = start.checked_add(self.fde_range(fde, start)?)?;
       (addr < end).then_some((start, end))
+   }
+
+   /// From the first function `.eh_frame_hdr` lists to the end of the last.
+   fn eh_frame_span(&self) -> Option<std::ops::Range<usize>> {
+      let hdr = self.eh_frame_hdr?;
+      let (start, fde) = self.eh_frame_entry(usize::MAX)?;
+      let first = i32::from_ne_bytes(self.read(hdr + 12, 4)?.try_into().ok()?);
+      Some(hdr.checked_add_signed(first as isize)?..start.checked_add(self.fde_range(fde, start)?)?)
    }
 
    /// `(start, fde)` of the last `.eh_frame_hdr` search table entry at or below

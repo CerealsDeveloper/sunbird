@@ -235,10 +235,16 @@ impl<'img> Index<'img> {
    /// the next listed start.
    fn add_leaves(&mut self) {
       let tables = self.build_tables(&self.functions);
+      let unlisted = self.unlisted_calls();
+      let calls = if unlisted.is_empty() {
+         Cow::Borrowed(&tables.calls.0[..])
+      } else {
+         Cow::Owned(sorted::join(vec![tables.calls.0.to_vec(), unlisted]))
+      };
       // The calls are sorted by target, so one walk along the sorted functions
       // finds each target's function.
       let (mut leaves, mut splits, mut listed, mut previous) = (Vec::new(), Vec::new(), 0, None);
-      for r in tables.calls.0.iter() {
+      for r in calls.iter() {
          let target = self.base + (r >> 32) as usize;
          if previous.replace(target) == Some(target) {
             continue;
@@ -299,6 +305,59 @@ impl<'img> Index<'img> {
       self.functions.extend(added);
       self.functions.sort_unstable();
       drop(self.tables.set(tables));
+   }
+
+   /// The direct calls, packed like [`Tables::calls`], made from arm64 code
+   /// between the functions `.eh_frame_hdr` lists. Android builds since 359206
+   /// keep FDEs only for the C++ that unwinds, so most of the Rust code sits
+   /// there, and the functions it calls start leaves of their own.
+   fn unlisted_calls(&self) -> Vec<u64> {
+      // Gaps split into pieces so the decode spreads over threads; arm64 code
+      // is fixed width, so a piece always starts on an instruction.
+      const PIECE: usize = 1 << 16;
+      if self.isa != Isa::Aarch64
+         || self.image.eh_frame_hdr.is_none()
+         || self.image.function_starts.is_some()
+         || self.image.pdata.is_some()
+      {
+         return Vec::new();
+      }
+      let pieces = self
+         .functions
+         .windows(2)
+         .flat_map(|pair| {
+            let (from, to) = (pair[0].1.next_multiple_of(4), pair[1].0);
+            (from..to)
+               .step_by(PIECE)
+               .map(move |at| (at, (at + PIECE).min(to)))
+         })
+         .collect::<Vec<_>>();
+      let base = self.base;
+      let found = across(&pieces, |part| {
+         let (mut calls, mut steps) = (Vec::new(), Vec::new());
+         for &(start, end) in part {
+            op::decode_into(
+               self.image,
+               self.isa,
+               start,
+               end,
+               usize::MAX,
+               false,
+               &mut steps,
+            );
+            calls.extend(steps.iter().filter_map(|step| {
+               let Op::Call(target) = step.op else {
+                  return None;
+               };
+               let site = u32::try_from(step.at.checked_sub(base)?).ok()?;
+               let target = u32::try_from(target.checked_sub(base)?).ok()?;
+               Some(u64::from(target) << 32 | u64::from(site))
+            }));
+         }
+         calls.sort_unstable();
+         calls
+      });
+      sorted::join(found)
    }
 
    /// Whether `addr` opens with a Thumb `push` that saves `lr`. ld merges

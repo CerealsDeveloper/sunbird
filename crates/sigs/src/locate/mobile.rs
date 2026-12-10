@@ -69,16 +69,18 @@ pub fn access_gate(ix: &Index<'_>) -> Found<[usize; 2]> {
 
 /// The host's client-access evaluator.
 ///
-/// It is the one function that loads the `{ptr, len}` slice naming the
-/// `2026-11-phoenix-app-access` experiment. The patcher rewrites it to return
-/// `Some(true)` on disk, and the Android runtime hooks it in memory, so this
-/// reads the same function on both. A second copy of the string sits in the
-/// image with no code referencing it, so the slot that backs a code load
-/// names the one evaluator.
+/// It loads the `2026-11-phoenix-app-access` experiment name and returns
+/// `None` (2) before its frame while the gate state is unset. Through 359201
+/// it loads the name as a `{ptr, len}` slot of an experiment table; from
+/// 359206 it builds that slice inline from the string's own address, which
+/// helpers that log the experiment load too, so the early `None` return names
+/// it. The patcher rewrites it to return `Some(true)` on disk, and the Android
+/// runtime hooks it in memory, so this reads the same function on both. A
+/// second copy of the string sits in the image with no code referencing it.
 pub fn access_evaluator(ix: &Index<'_>) -> Found<usize> {
    const EXPERIMENT: &[u8] = b"2026-11-phoenix-app-access";
    let width = ix.image.pointer_width;
-   let mut funcs = Vec::new();
+   let mut sites = Vec::new();
    for string in ix.image.find_data(EXPERIMENT) {
       let target = (string as u64).to_le_bytes();
       let slots = ix
@@ -95,19 +97,53 @@ pub fn access_evaluator(ix: &Index<'_>) -> Found<usize> {
             slot % width == 0 && ix.image.read_usize(slot + width) == Some(EXPERIMENT.len())
          });
       for slot in slots {
-         for (site, _) in ix.loads_of(slot..slot + 1) {
-            if let Some(func) = ix.image.function_containing(site) {
-               funcs.push(func);
-            }
-         }
+         sites.extend(
+            ix.loads_of(slot..slot + 1)
+               .into_iter()
+               .map(|(site, _)| site),
+         );
       }
+      sites.extend(
+         ix.loads_of(string..string + 1)
+            .into_iter()
+            .map(|(site, _)| site),
+      );
    }
+   let mut funcs = sites
+      .into_iter()
+      .filter_map(|site| ix.function(site))
+      .filter(|func| returns_none_early(ix, func))
+      .map(|func| func.start)
+      .collect::<Vec<usize>>();
    funcs.sort_unstable();
    funcs.dedup();
    match funcs[..] {
       [func] => Ok(func),
       _ => Err(format!("access evaluator matched {} functions", funcs.len())),
    }
+}
+
+/// Whether `func`'s first steps, before any call, return `mov <ret>, #2;
+/// ret` inline (Thumb-2 skips over it) or branch to it (arm64 keeps it past
+/// the body).
+fn returns_none_early(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   const HEAD: usize = 24;
+   let ret = ix.isa.ret();
+   let steps = func.steps();
+   let none = |at: usize| {
+      matches!(steps[at].op, Op::Imm { reg, value: 2 } if reg == ret)
+         && steps.get(at + 1).is_some_and(|next| next.op == Op::Ret)
+   };
+   let head = steps
+      .iter()
+      .take(HEAD)
+      .take_while(|step| !matches!(step.op, Op::Call(_)))
+      .count();
+   (0..head).any(|at| {
+      none(at)
+         || matches!(steps[at].op, Op::Branch(target)
+            if steps.iter().position(|step| step.at == target).is_some_and(none))
+   })
 }
 
 /// The iOS build expiry check, which writes `Valid` (0), `ExpiringSoon` (1)

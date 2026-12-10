@@ -9,9 +9,16 @@ use object::{
    ObjectSection,
    elf,
 };
-use phoenix_sigs::file::{
-   ElfFile,
-   Machine,
+use phoenix_sigs::{
+   file::{
+      ElfFile,
+      Machine,
+   },
+   index::{
+      Index,
+      Isa,
+   },
+   locate,
 };
 
 use crate::{
@@ -154,7 +161,20 @@ fn needed_name(path: &str, data: &[u8]) -> Result<usize, Error> {
    }
 }
 
+/// The evaluator [`locate::mobile::access_evaluator`] finds on arm64 and
+/// Thumb-2, so the patcher and the runtime read the same function. The wasm
+/// build has no x86-64 decoder, so `x86_64` hosts keep the table scan.
 fn access_evaluator(path: &str, data: &[u8], file: &ElfFile<'_>) -> Result<usize, Error> {
+   let isa = match file.machine {
+      Machine::Aarch64 => Isa::Aarch64,
+      Machine::Arm => Isa::Thumb2,
+      Machine::X86_64 => return x86_access_evaluator(path, data, file),
+   };
+   locate::mobile::access_evaluator(&Index::new(&file.image, isa))
+      .map_err(|err| Error::Host(format!("{path}: {err}")))
+}
+
+fn x86_access_evaluator(path: &str, data: &[u8], file: &ElfFile<'_>) -> Result<usize, Error> {
    let image = &file.image;
    let text = text_range(path, data)?;
    let width = image.pointer_width;
