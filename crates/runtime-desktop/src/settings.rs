@@ -1020,6 +1020,9 @@ unsafe extern "C" fn page_clicked<const PAGE: usize>(
 ) {
    gpui::select_tab(Tab::ALL[PAGE]);
    open();
+   // The Settings redraw target is the page body's view, and the header
+   // showing the tab's title is Discord's own.
+   crate::modal::force_redraw();
 }
 
 /// The Sunbird row's click, in the shape of [`gpui`]'s button callbacks.

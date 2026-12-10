@@ -1453,9 +1453,10 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       .then(|| read_usize(incoming_slice, hooks.layout.colors_ref + 8))
       .filter(|&ptr| ptr != 0);
 
-   let (old_base, patched) = {
+   let (old_base, patched, switched) = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       let own_ptr = is_own_color_ptr(hooks, &state, incoming_slice);
+      let switched = !own_ptr && state.base.is_some();
       let mut snapshot_raw = snapshot_raw;
       let old = if own_ptr && state.base.is_some() {
          // Preserve Discord's unmodified base colors and saved `pre_filter`
@@ -1512,7 +1513,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       state.patched_installed = hits > 0;
       PENDING_APPLY.store(false, Ordering::Release);
       drop(state);
-      (old, patched)
+      (old, patched, switched)
    };
 
    if let Some(mut old_raw) = old_base {
@@ -1529,6 +1530,12 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       let _guard = DetourGuard::enter();
       // SAFETY: `patched` is a valid owned `ManaTheme`.
       unsafe { (hooks.orig_set_global)(app, patched.as_mut_ptr()) };
+      // When Discord switches themes while running, as READY's settings sync
+      // does on a build's first start, the table installed here leaves
+      // Discord's colors on screen until a flush installs it again.
+      if switched {
+         request_apply();
+      }
    } else {
       let _guard = DetourGuard::enter();
       // SAFETY: forwarding Discord's unmodified `incoming`.
