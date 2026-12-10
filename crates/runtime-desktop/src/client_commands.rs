@@ -21,6 +21,10 @@ use std::{
       Context,
       Waker,
    },
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use phoenix_hook::image::Image;
@@ -375,14 +379,32 @@ unsafe extern "C" fn get_detour(out: *mut u8, client: *const usize, channel: u64
 
 /// Runs `request` (`{"type": name, ...args}`) as the account in front and
 /// returns the reply JSON. Keep the client through invalidation because a
-/// command can switch the active account.
+/// command can switch the active account. Before sign-in it blocks until a
+/// client shows up, for up to [`CLIENT_WAIT`].
 pub fn run(request: &str) -> Result<String, Error> {
-   let arc = client().ok_or(Error::Unavailable)?;
+   let arc = wait_for_client().ok_or(Error::Unavailable)?;
    let reply = run_on(arc, request)?;
    if let Some(channel) = reply_invalidation(request, &reply) {
       invalidate_reply(arc, channel);
    }
    Ok(reply)
+}
+
+/// Plugins start before Discord has a client for the signed-in account.
+const CLIENT_WAIT: Duration = Duration::from_secs(30);
+
+fn wait_for_client() -> Option<usize> {
+   RUNNER.get()?;
+   let deadline = Instant::now() + CLIENT_WAIT;
+   loop {
+      if let Some(arc) = client() {
+         return Some(arc);
+      }
+      if Instant::now() >= deadline {
+         return None;
+      }
+      std::thread::sleep(Duration::from_millis(250));
+   }
 }
 
 #[cfg(any(x86_desktop, target_os = "macos"))]
