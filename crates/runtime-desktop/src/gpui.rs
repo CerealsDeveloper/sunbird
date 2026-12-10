@@ -538,6 +538,8 @@ enum Action {
    ImportThemeFile,
    ImportThemeUrl,
    DeleteTheme(String),
+   /// Opens a theme's `@param` settings.
+   ThemeSettings(String),
    OpenThemesFolder,
    OpenPluginsFolder,
    /// A native `Select`'s options, picked by index.
@@ -683,6 +685,7 @@ unsafe extern "C" fn button_callback(
 /// Runs a pressed button's or element's action. `window` and `app` are the
 /// live GPUI handles from the callback; actions that do not open a page or
 /// touch GPUI pass null for both.
+#[expect(clippy::too_many_lines, reason = "one arm per action")]
 fn run(action: Action, window: *mut c_void, app: *mut c_void) {
    let _ = std::panic::catch_unwind(move || {
       match action {
@@ -774,6 +777,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
          Action::ImportThemeFile => themes::import_file(),
          Action::ImportThemeUrl => themes::import_url(),
          Action::DeleteTheme(file) => themes::delete(file),
+         Action::ThemeSettings(file) => themes::open_settings(file),
          Action::OpenThemesFolder => themes::open_folder(),
          Action::OpenPluginsFolder => plugins::open_folder(),
          Action::InstallCatalog(name) => {

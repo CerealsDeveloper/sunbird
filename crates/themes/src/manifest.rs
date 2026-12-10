@@ -12,6 +12,10 @@ use crate::{
       ThemeMeta,
       ThemeMode,
    },
+   params::{
+      self,
+      Param,
+   },
    spec::ThemeSpec,
 };
 
@@ -43,6 +47,9 @@ pub struct ThemeManifest {
    /// WGSL shaders by name, which the shader-background plugin draws.
    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
    pub shaders:      BTreeMap<String, String>,
+   /// Its settings, as `@param` tags give them in a `.theme.css`.
+   #[serde(default, skip_serializing_if = "Vec::is_empty")]
+   pub params:       Vec<Param>,
 }
 
 fn normalize_map(input: BTreeMap<String, String>) -> BTreeMap<String, String> {
@@ -62,6 +69,10 @@ fn normalize_map(input: BTreeMap<String, String>) -> BTreeMap<String, String> {
 
 impl From<ThemeManifest> for ThemeSpec {
    fn from(manifest: ThemeManifest) -> Self {
+      let mut checked = Vec::new();
+      for param in manifest.params {
+         params::push(&mut checked, param);
+      }
       Self {
          meta:         ThemeMeta {
             name:        manifest.name,
@@ -70,12 +81,14 @@ impl From<ThemeManifest> for ThemeSpec {
             version:     manifest.version,
             source:      manifest.source,
             mode:        manifest.mode,
+            params:      checked,
          },
          root:         normalize_map(manifest.tokens),
          dark:         normalize_map(manifest.dark_tokens),
          light:        normalize_map(manifest.light_tokens),
          radius_scale: manifest.radius_scale.filter(|v| (0.0..=2.5).contains(v)),
          has_shader:   manifest.shaders.contains_key("background"),
+         picked:       params::Picked::new(),
       }
    }
 }

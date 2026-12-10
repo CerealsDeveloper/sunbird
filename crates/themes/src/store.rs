@@ -1,6 +1,7 @@
 //! Disk storage for Sunbird's `themes/` folder and `themes.json` config.
 
 use std::{
+   collections::BTreeMap,
    fs,
    io::{
       self,
@@ -16,6 +17,7 @@ use serde::{
 
 use crate::{
    css::ThemeMeta,
+   params::Picked,
    spec::ThemeSpec,
 };
 
@@ -26,6 +28,18 @@ pub struct ThemeConfig {
    pub active:    Option<String>,
    #[serde(default, skip_serializing_if = "String::is_empty")]
    pub quick_css: String,
+   /// What was picked for each theme's `@param`s, by file. A theme keeps
+   /// its own while another shows.
+   #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+   pub settings:  BTreeMap<String, Picked>,
+}
+
+impl ThemeConfig {
+   /// What was picked for `file`'s `@param`s.
+   #[must_use]
+   pub fn picked(&self, file: &str) -> Picked {
+      self.settings.get(file).cloned().unwrap_or_default()
+   }
 }
 
 /// One installed `.theme.css` or `.theme.json` file discovered in `themes/`.
@@ -167,7 +181,8 @@ pub fn load_active_spec(themes_dir: &Path, config: &ThemeConfig) -> Option<Theme
       .as_deref()
       .and_then(|file| {
          let raw = read_contained_theme(themes_dir, file).ok()?;
-         ThemeSpec::parse_file(file, &raw).ok()
+         let spec = ThemeSpec::parse_file(file, &raw).ok()?;
+         Some(spec.with_picked(config.picked(file)))
       });
    let quick = (!config.quick_css.trim().is_empty())
       .then(|| ThemeSpec::parse_css(&config.quick_css));
@@ -357,6 +372,7 @@ mod tests {
       let mut cfg = ThemeConfig {
          active:    Some("dracula.theme.css".to_owned()),
          quick_css: "--accent-color: #bd93f9;".to_owned(),
+         settings:  BTreeMap::new(),
       };
       save_config(&cfg_path, &cfg).expect("save");
       let loaded = load_config(&cfg_path);
@@ -377,6 +393,49 @@ mod tests {
       cfg.quick_css.clear();
       assert!(load_active_spec(&themes_dir, &cfg).is_none());
 
+      let _ = fs::remove_dir_all(&dir);
+   }
+
+   #[test]
+   fn gives_the_active_theme_its_saved_settings() {
+      let dir = temp_dir("settings");
+      let themes_dir = dir.join("themes");
+      fs::create_dir_all(&themes_dir).expect("mkdir themes");
+      fs::write(
+         themes_dir.join("ink.theme.css"),
+         "/* @param bg color #282a36 Background */\n:root { --bg-primary: var(--param-bg); }",
+      )
+      .expect("write css");
+      let cfg_path = dir.join("themes.json");
+      let cfg = ThemeConfig {
+         active:    Some("ink.theme.css".to_owned()),
+         quick_css: String::new(),
+         settings:  BTreeMap::from([(
+            "ink.theme.css".to_owned(),
+            Picked::from([("bg".to_owned(), serde_json::json!("#101010"))]),
+         )]),
+      };
+      save_config(&cfg_path, &cfg).expect("save");
+      let saved = fs::read_to_string(&cfg_path).expect("read");
+      assert!(saved.contains(r##""bg": "#101010""##), "{saved}");
+      let loaded = load_config(&cfg_path);
+      assert_eq!(loaded, cfg);
+      // A config an older Sunbird wrote reads with nothing picked.
+      assert_eq!(
+         serde_json::from_str::<ThemeConfig>(r#"{ "active": "ink.theme.css" }"#)
+            .expect("parses")
+            .picked("ink.theme.css"),
+         Picked::new()
+      );
+
+      let spec = load_active_spec(&themes_dir, &loaded).expect("active spec");
+      assert_eq!(
+         spec
+            .resolve(ThemeMode::Dark)
+            .tokens
+            .get("background-base-low"),
+         Some(&Color::rgb(0x10, 0x10, 0x10))
+      );
       let _ = fs::remove_dir_all(&dir);
    }
 

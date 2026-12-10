@@ -19,8 +19,8 @@ use super::{
    matches_query,
 };
 
-/// Settings' gear, for a card whose plugin has settings.
-const GEAR_SVG: &str =
+/// Settings' gear, for a card whose plugin or theme has settings.
+pub(super) const GEAR_SVG: &str =
    "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\"><path fill-rule=\"evenodd\" \
     d=\"M19.90 9.81 L22.64 10.17 L22.64 13.83 L19.90 14.19 L19.13 16.04 L20.82 18.23 L18.23 20.82 \
     L16.04 19.13 L14.19 19.90 L13.83 22.64 L10.17 22.64 L9.81 19.90 L7.96 19.13 L5.77 20.82 L3.18 \

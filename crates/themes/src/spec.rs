@@ -15,6 +15,7 @@ use crate::{
       resolve_all_vars,
    },
    manifest::ThemeManifest,
+   params::Picked,
 };
 
 /// Platform-agnostic theme specification before resolving against Discord's
@@ -29,6 +30,9 @@ pub struct ThemeSpec {
    /// Whether it declares a `@shader background`, which shader-background
    /// draws behind its surfaces.
    pub has_shader:   bool,
+   /// What was picked for its `@param`s, which [`ThemeSpec::resolve`] gives
+   /// its CSS as `--param-<name>`.
+   pub picked:       Picked,
 }
 
 /// Fully resolved token table and controls for a concrete [`ThemeMode`].
@@ -107,7 +111,26 @@ impl ThemeSpec {
          light: parsed.light,
          radius_scale,
          has_shader: crate::css::has_background_shader(css),
+         picked: Picked::new(),
       }
+   }
+
+   /// This theme with `picked` for its `@param`s.
+   #[must_use]
+   pub fn with_picked(mut self, picked: Picked) -> Self {
+      self.picked = picked;
+      self
+   }
+
+   /// Whether its colors read a `@param`, so they change with what is
+   /// picked for it.
+   #[must_use]
+   pub fn reads_params(&self) -> bool {
+      !self.meta.params.is_empty()
+         && [&self.root, &self.dark, &self.light]
+            .into_iter()
+            .flat_map(BTreeMap::values)
+            .any(|value| value.contains("--param-"))
    }
 
    /// Parses a `.theme.json` manifest.
@@ -171,6 +194,9 @@ impl ThemeSpec {
          ThemeMode::Light => &self.light,
       };
       raw.extend(scoped.iter().map(|(k, v)| (k.clone(), v.clone())));
+      for param in &self.meta.params {
+         raw.insert(param.var(), param.css(&self.picked));
+      }
 
       let resolved_vars = resolve_all_vars(&raw);
       let radius_scale = extract_radius_scale(&resolved_vars).or(self.radius_scale);
@@ -198,6 +224,7 @@ mod tests {
    use crate::{
       Color,
       ThemeMode,
+      params::Picked,
    };
 
    #[test]
@@ -212,6 +239,43 @@ mod tests {
       assert!(ThemeSpec::parse_json(json).unwrap().has_shader);
       let quick = ThemeSpec::parse_css(shader);
       assert!(ThemeSpec::default().merge(&quick).has_shader);
+   }
+
+   #[test]
+   fn gives_its_params_to_its_css() {
+      let spec = ThemeSpec::parse_css(
+         "/*\n * @name Ink\n * @param ink color #ff0000 Ink\n * @param bold switch on\n */\n:root \
+          { --text-default: var(--param-ink); }",
+      );
+      assert_eq!(spec.meta.name, "Ink");
+      assert_eq!(spec.meta.params.len(), 2);
+      assert!(spec.reads_params());
+      assert_eq!(
+         spec.resolve(ThemeMode::Dark).tokens["text-default"],
+         Color::rgb(0xFF, 0, 0)
+      );
+      let picked = spec.with_picked(Picked::from([(
+         "ink".to_owned(),
+         serde_json::json!("#00ff00"),
+      )]));
+      assert_eq!(
+         picked.resolve(ThemeMode::Light).tokens["text-default"],
+         Color::rgb(0, 0xFF, 0)
+      );
+      let unread =
+         ThemeSpec::parse_css("/* @param ink color #ff0000 */ :root { --text-default: #fff; }");
+      assert!(!unread.reads_params());
+      let json = r##"{ "params": [
+         { "name": "ink", "kind": "color", "default": "#00f" },
+         { "name": "bad name", "kind": "switch", "default": true }
+      ], "tokens": { "text-default": "var(--param-ink)" } }"##;
+      let manifest = ThemeSpec::parse_json(json).unwrap();
+      assert_eq!(manifest.meta.params.len(), 1);
+      assert_eq!(manifest.meta.params[0].label, "ink");
+      assert_eq!(
+         manifest.resolve(ThemeMode::Dark).tokens["text-default"],
+         Color::rgb(0, 0, 0xFF)
+      );
    }
 
    #[test]
