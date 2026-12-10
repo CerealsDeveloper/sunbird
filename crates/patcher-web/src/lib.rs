@@ -22,6 +22,7 @@ use patcher::{
    Bundled,
    Error,
    Frida,
+   Gate,
    Library,
    MergePart,
    PackageName,
@@ -61,6 +62,7 @@ pub struct Build {
    plugins:   BTreeMap<String, Bundled>,
    scripts:   Vec<(String, String)>,
    frida:     Option<Frida>,
+   gate:      Gate,
    prepared:  Option<Prepared>,
 }
 
@@ -101,6 +103,17 @@ impl Build {
    #[wasm_bindgen(js_name = addWasmPlugin)]
    pub fn add_wasm_plugin(&mut self, name: String, bytes: Vec<u8>) {
       self.plugins.insert(name, Bundled::Wasm(bytes));
+   }
+
+   /// Leaves Discord as it ships, only merged and signed: no access patches,
+   /// and no libraries, plugins or Frida, which the merge then refuses.
+   #[wasm_bindgen(js_name = keepStock)]
+   #[expect(
+      clippy::missing_const_for_fn,
+      reason = "wasm-bindgen exports plain functions"
+   )]
+   pub fn keep_stock(&mut self) {
+      self.gate = Gate::Stock;
    }
 
    #[wasm_bindgen(js_name = selectPlugin)]
@@ -230,6 +243,7 @@ impl Build {
       let payload = Payload {
          runtime,
          frida: self.frida.take(),
+         gate: self.gate,
       };
       let mut prepared = payload.prepare()?;
       prepared.select_plugins(&self.selected)?;

@@ -6,6 +6,8 @@
 //!   `liblog.so` becomes the loader.
 //! - The loader, the libraries it needs and the plugin bundle land next to the
 //!   host library in its ABI split.
+//! - [`Gate::Stock`] skips the patches above for Discord as it ships, which
+//!   still installs from one merged APK.
 //! - Output is signed with phoenix's key, either split by split for `adb
 //!   install-multiple` or merged into one APK, which is what a browser download
 //!   can install.
@@ -305,11 +307,24 @@ impl Frida {
    }
 }
 
+/// What the APK does with Discord's client-access gate.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gate {
+   /// The access evaluator returns true and the launcher always picks
+   /// Phoenix.
+   #[default]
+   Open,
+   /// Discord as it ships, only merged and signed, so the gate and launcher
+   /// follow Discord's own rollout. It takes no runtime or Frida.
+   Stock,
+}
+
 /// What goes into the APK beyond the access patches.
 #[derive(Default)]
 pub struct Payload {
    pub runtime: Option<Runtime>,
    pub frida:   Option<Frida>,
+   pub gate:    Gate,
 }
 
 /// An Android package name, which also has to fit the 127 UTF-16 units of a
@@ -358,6 +373,7 @@ impl fmt::Display for PackageName {
 /// A [`Payload`] ready to add: the loader loads the gadget when both ride
 /// along, and the plugins are serialized once. Output borrows its libraries.
 pub struct Prepared {
+   gate:      Gate,
    needed:    Option<&'static str>,
    libraries: Vec<Library>,
    bundle:    Option<Vec<u8>>,
@@ -413,13 +429,23 @@ impl Prepared {
 
 impl Payload {
    pub fn prepare(self) -> Result<Prepared, Error> {
-      let Self { runtime, frida } = self;
+      let Self {
+         runtime,
+         frida,
+         gate,
+      } = self;
+      if gate == Gate::Stock && (runtime.is_some() || frida.is_some()) {
+         return Err(Error::Input(
+            "stock Discord takes no plugin runtime or Frida".into(),
+         ));
+      }
       let Some(Runtime {
          mut libraries,
          plugins,
       }) = runtime
       else {
          return Ok(Prepared {
+            gate,
             needed: frida.as_ref().map(|_| frida::GADGET),
             libraries: Vec::new(),
             bundle: None,
@@ -436,6 +462,7 @@ impl Payload {
          }
       }
       Ok(Prepared {
+         gate,
          needed: Some(LOADER),
          libraries,
          bundle: (!plugins.is_empty()).then(|| bundle(&plugins)).transpose()?,
@@ -452,8 +479,9 @@ struct Progress {
 }
 
 impl Progress {
-   const fn check(&self) -> Result<(), Error> {
-      if self.dex && !self.host.is_empty() {
+   /// A stock build patches nothing, so it has nothing to check.
+   fn check(&self, gate: Gate) -> Result<(), Error> {
+      if gate == Gate::Stock || (self.dex && !self.host.is_empty()) {
          return Ok(());
       }
       Err(Error::Incomplete {
@@ -502,7 +530,8 @@ fn patch_split<'a>(
          continue;
       }
       let name = &record.name;
-      if let Some(dir) = library.and_then(|library| host::lib_dir(name, library)) {
+      let open = prepared.gate == Gate::Open;
+      if open && let Some(dir) = library.and_then(|library| host::lib_dir(name, library)) {
          let (patched, owned) = if record.method == Method::Stored {
             let data = &mut apk[record.data.clone()];
             (host::patch(name, data, prepared.needed)?, None)
@@ -520,7 +549,8 @@ fn patch_split<'a>(
          dirs.push((dir.to_owned(), patched.machine));
          progress.host.push(patched.machine);
          replaced[index] = Some(owned);
-      } else if is_dex(name)
+      } else if open
+         && is_dex(name)
          && let Some(data) = patch_dex(&record.entry(apk), progress.dex, &mut font)?
       {
          log(&format!("{name}: launcher returns true"));
@@ -670,7 +700,7 @@ pub fn splits<'a>(
             })
       })
       .collect::<Result<Vec<_>, Error>>()?;
-   progress.check()?;
+   progress.check(prepared.gate)?;
 
    patched
       .into_iter()
@@ -731,6 +761,7 @@ pub fn merge<'a>(
    };
 
    log(&match &prepared.plugins {
+      None if prepared.gate == Gate::Stock => "stock Discord: no patches".to_owned(),
       None => "plugin runtime: off".to_owned(),
       Some(names) if names.is_empty() => "plugins: none".to_owned(),
       Some(names) => format!("plugins: {}", names.join(", ")),
@@ -738,7 +769,7 @@ pub fn merge<'a>(
    let mut progress = Progress::default();
    let base_entries = patch_split(base, prepared, &mut progress, log)?;
    let abi_entries = patch_split(abi, prepared, &mut progress, log)?;
-   progress.check()?;
+   progress.check(prepared.gate)?;
 
    let config_entries = configs
       .iter()
@@ -758,7 +789,7 @@ pub fn merge<'a>(
    for entry in base_entries {
       match entry.name.as_str() {
          "AndroidManifest.xml" => {
-            let patched = manifest::patch(&entry.data()?, &package.0, label)?;
+            let patched = manifest::patch(&entry.data()?, &package.0, label, prepared.gate)?;
             let mut line = format!(
                "manifest: removed {} split attribute(s), splits.required=false: {}",
                patched.removed, patched.flipped
@@ -924,6 +955,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
    };
 
    log(&match &prepared.plugins {
+      None if prepared.gate == Gate::Stock => "stock Discord: no patches".to_owned(),
       None => "plugin runtime: off".to_owned(),
       Some(names) if names.is_empty() => "plugins: none".to_owned(),
       Some(names) => format!("plugins: {}", names.join(", ")),
@@ -953,7 +985,7 @@ pub fn merge_stream<'a, S: zip::Source + ?Sized>(
       &mut progress,
       log,
    )?;
-   progress.check()?;
+   progress.check(prepared.gate)?;
 
    let mut added = 0;
    for (cfg_idx, cfg_records) in &configs {
@@ -1009,7 +1041,7 @@ where
       match record.name.as_str() {
          "AndroidManifest.xml" => {
             let data = record.contents(base_src)?;
-            let patched = manifest::patch(&data, &package.0, label)?;
+            let patched = manifest::patch(&data, &package.0, label, prepared.gate)?;
             let mut line = format!(
                "manifest: removed {} split attribute(s), splits.required=false: {}",
                patched.removed, patched.flipped
@@ -1045,7 +1077,7 @@ where
             ));
             stream.emit_entry(Entry::stored(record.name.clone(), merged)?)?;
          },
-         name if is_dex(name) => {
+         name if prepared.gate == Gate::Open && is_dex(name) => {
             if let Some(data) =
                patch_dex_with(|| record.contents(base_src), progress.dex, &mut font)?
             {
@@ -1109,7 +1141,9 @@ where
       {
          continue;
       }
-      if let Some(dir) = library.and_then(|library| host::lib_dir(&record.name, library)) {
+      if prepared.gate == Gate::Open
+         && let Some(dir) = library.and_then(|library| host::lib_dir(&record.name, library))
+      {
          let mut data = record.contents(abi_src)?;
          let patched = host::patch(&record.name, &mut data, prepared.needed)?;
          let renamed = prepared

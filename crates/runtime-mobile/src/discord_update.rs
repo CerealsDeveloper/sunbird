@@ -25,6 +25,7 @@ use std::{
 };
 
 use patcher::{
+   Gate,
    LOADER,
    Library,
    PackageName,
@@ -451,6 +452,7 @@ fn update(build: &Build) -> Result<(), String> {
    let prepared = Payload {
       runtime: Some(Runtime { libraries, plugins: BTreeMap::new() }),
       frida:   None,
+      gate:    Gate::Open,
    }
    .prepare()
    .map_err(|err| err.to_string())?;

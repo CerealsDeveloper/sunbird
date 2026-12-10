@@ -6,7 +6,8 @@
 //! Writes the signed splits to `<dir>`, for `adb install-multiple <dir>/*.apk`.
 //! With `--merge`, `--out` names one APK merged from the splits instead, which
 //! `--package` and `--label` install next to Discord. Without `--loader` only
-//! the access patches go in.
+//! the access patches go in, and `--stock` leaves those out too: Discord as it
+//! ships, merged and signed.
 //!
 //! `patcher --swap --loader <libphoenix.so> --out <file.apk> <patched.apk>`
 //! replaces the loader in an APK this patcher merged, such as the one installed
@@ -44,6 +45,7 @@ use patcher::{
    Apk,
    Bundled,
    Frida,
+   Gate,
    LOADER,
    Library,
    PackageName,
@@ -52,11 +54,11 @@ use patcher::{
 };
 
 const USAGE: &str = "usage: patcher --out <dir or file.apk> [--merge [--package <name>] [--label \
-                     <name>]] [--loader <libphoenix.so> [--lib [<name>=]<extra.so>]... [--plugin \
-                     <name.js|name.wasm>]...] [--frida <gadget.so[.gz]> --frida-bootstrap \
-                     <bootstrap.js> [--frida-script <x.js>]...] <split.apk>...\n       patcher \
-                     --swap --loader <libphoenix.so> --out <file.apk> <patched.apk>\n       \
-                     patcher --check-host <base.apk>";
+                     <name>]] [--stock | --loader <libphoenix.so> [--lib [<name>=]<extra.so>]... \
+                     [--plugin <name.js|name.wasm>]...] [--frida <gadget.so[.gz]> \
+                     --frida-bootstrap <bootstrap.js> [--frida-script <x.js>]...] \
+                     <split.apk>...\n       patcher --swap --loader <libphoenix.so> --out \
+                     <file.apk> <patched.apk>\n       patcher --check-host <base.apk>";
 
 #[derive(Default)]
 struct Args {
@@ -64,6 +66,7 @@ struct Args {
    merge:     bool,
    swap:      bool,
    check:     bool,
+   gate:      Gate,
    package:   Option<String>,
    label:     Option<String>,
    loader:    Option<PathBuf>,
@@ -86,6 +89,7 @@ impl Args {
             Some("--merge") => parsed.merge = true,
             Some("--swap") => parsed.swap = true,
             Some("--check-host") => parsed.check = true,
+            Some("--stock") => parsed.gate = Gate::Stock,
             Some("--package") => parsed.package = Some(text(value()?)?),
             Some("--label") => parsed.label = Some(text(value()?)?),
             Some("--loader") => parsed.loader = Some(value()?),
@@ -165,7 +169,11 @@ impl Args {
             Ok(Frida::new(read(gadget)?, script)?)
          })
          .transpose()?;
-      Ok(Payload { runtime, frida })
+      Ok(Payload {
+         runtime,
+         frida,
+         gate: self.gate,
+      })
    }
 }
 

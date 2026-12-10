@@ -13,6 +13,7 @@ use std::collections::{
 
 use crate::{
    Error,
+   Gate,
    arsc::Pool,
    bytes::{
       Bytes,
@@ -131,13 +132,21 @@ fn chunks(bytes: Bytes<'_>, len: usize) -> Result<Vec<Chunk>, Error> {
    Ok(chunks)
 }
 
-pub fn patch(source: &[u8], package: &str, label: Option<&str>) -> Result<Patched, Error> {
+/// Patches the manifest for `package` and `label`. An open `gate` also asks
+/// for the install permission Sunbird's updater needs.
+pub fn patch(
+   source: &[u8],
+   package: &str,
+   label: Option<&str>,
+   gate: Gate,
+) -> Result<Patched, Error> {
    let bytes = Bytes(source);
    let chunks = chunks(bytes, source.len())?;
 
    let mut plan = Plan {
       package,
       label,
+      install: gate == Gate::Open,
       ..Plan::default()
    };
    let mut pool: Option<(usize, Pool<'_>)> = None;
@@ -264,6 +273,7 @@ struct Plan<'a> {
    edits:             HashMap<usize, Edit>,
    drops:             HashSet<usize>,
    app_label:         Option<u32>,
+   install:           bool,
    has_install:       bool,
    sample_permission: Option<usize>,
    flipped:           bool,
@@ -407,7 +417,7 @@ impl Plan<'_> {
       mut pool: Pool<'_>,
    ) -> Result<Patched, Error> {
       let install = match self.sample_permission {
-         Some(sample) if !self.has_install => {
+         Some(sample) if self.install && !self.has_install => {
             Some((
                sample,
                self.intern(pool.raws.len(), INSTALL_PACKAGES.to_owned())?,
@@ -565,7 +575,13 @@ mod tests {
          .find(|record| record.name == "AndroidManifest.xml")
          .unwrap();
       let source = record.entry(&apk).data().unwrap().into_owned();
-      let patched = super::patch(&source, "com.discord.phoenix", Some("Phoenix")).unwrap();
+      let patched = super::patch(
+         &source,
+         "com.discord.phoenix",
+         Some("Phoenix"),
+         crate::Gate::Open,
+      )
+      .unwrap();
       assert_eq!(super::read(&patched.data).unwrap(), super::Info {
          package:      "com.discord.phoenix".to_owned(),
          version_code: original.version_code,
