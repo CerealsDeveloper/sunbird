@@ -477,6 +477,34 @@ fn expand(plugin: Plugin, implemented: &[String]) -> syn::Result<proc_macro2::To
          },
       },
       Handler {
+         export:  "voice-join-handler",
+         grant:   None,
+         methods: &["voice_join_requested"],
+         items:   quote! {
+            /// The user picked voice channel `channel` to join, before Discord
+            /// connects. `Drop` cancels the join.
+            fn voice_join_requested(
+               _tag: Tag,
+               _channel: u64,
+            ) -> #handlers::voice_join_handler::Verdict {
+               #handlers::voice_join_handler::Verdict::Keep
+            }
+         },
+         forward: quote! {
+            impl #handlers::voice_join_handler::Guest for SunbirdExports {
+               fn on_voice_join_request(
+                  tag: u32,
+                  channel: u64,
+               ) -> #handlers::voice_join_handler::Verdict {
+                  let Ok(tag) = Tag::try_from(tag) else {
+                     return #handlers::voice_join_handler::Verdict::Keep;
+                  };
+                  <#ty as Plugin>::voice_join_requested(tag, channel)
+               }
+            }
+         },
+      },
+      Handler {
          export:  "account-handler",
          grant:   None,
          methods: &["account_switched"],
