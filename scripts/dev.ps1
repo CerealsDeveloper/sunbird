@@ -317,8 +317,9 @@ try {
          "Process"
       )
       $cleanPath = ($env:PATH -split ';' | Where-Object { $_ -notmatch 'mingw' }) -join ';'
-      if (Test-Path "E:\phoenix-build\bin") {
-         $env:PATH = "E:\phoenix-build\bin;$cleanPath"
+      $buildBin = Join-Path (Split-Path $TargetDir -Parent) "bin"
+      if (Test-Path $buildBin) {
+         $env:PATH = "$buildBin;$cleanPath"
       } else {
          $env:PATH = $cleanPath
       }
