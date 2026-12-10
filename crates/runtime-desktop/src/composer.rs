@@ -662,7 +662,7 @@ pub mod buttons {
       let previous_list = super::input::LIST_DRAWN.replace(false);
       #[cfg(any(x86_desktop, target_os = "macos"))]
       // SAFETY: these are the original arguments in the slots checked by view_notify.
-      let previous_view = unsafe { scope_view(a3, a4) };
+      let previous_view = unsafe { scope_view([a0, a1, a2, a3, a4]) };
       // SAFETY: forwards every argument to the render.
       let mut out = unsafe { orig(a0, a1, a2, a3, a4) };
       #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -681,11 +681,14 @@ pub mod buttons {
    }
 
    #[cfg(any(x86_desktop, target_os = "macos"))]
-   unsafe fn scope_view(window: usize, cx: usize) -> Option<crate::redraw::EntityId> {
+   unsafe fn scope_view(args: [usize; 5]) -> Option<crate::redraw::EntityId> {
       use crate::redraw;
-      if !redraw::available() || cx == 0 {
+      let Some((&window, &cx)) = redraw::composer_window()
+         .and_then(|slot| Some((args.get(slot)?, args.get(slot + 1)?)))
+         .filter(|&(_, &cx)| cx != 0)
+      else {
          return super::ACTIVE_VIEW.replace(None);
-      }
+      };
       // SAFETY: the locator verifies the hidden result slot, the Window,
       // and that this UI-thread render reads the App at the start of Context.
       let view = unsafe {

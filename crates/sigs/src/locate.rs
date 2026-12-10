@@ -1128,7 +1128,14 @@ pub const LOCATORS: &[Locator] = &[
          settings::settings_visibility(ix).map(|guards| {
             guards
                .iter()
-               .map(|guard| format!("{:#x} (imm8 {:#x})", guard.cmp, guard.imm8()))
+               .map(|guard| {
+                  format!(
+                     "{:#x} (imm8 {:#x}, page {})",
+                     guard.cmp,
+                     guard.imm8(),
+                     guard.page()
+                  )
+               })
                .collect::<Vec<_>>()
                .join(", ")
          })
@@ -1448,8 +1455,9 @@ pub const LOCATORS: &[Locator] = &[
          let found = counts::pending_counts(ix)?;
          let badges = found
             .badges
-            .iter()
-            .map(|&badge| hookable(ix, badge))
+            .funcs()
+            .into_iter()
+            .map(|badge| hookable(ix, badge))
             .collect::<Found<Vec<String>>>()?;
          Ok(format!(
             "badges {}, friend requests {}, message requests {:#x}",
