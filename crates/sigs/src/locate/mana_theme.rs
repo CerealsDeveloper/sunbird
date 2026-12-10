@@ -1150,7 +1150,9 @@ fn capped_fields(isa: Isa, steps: &[Step], arg: Reg) -> Vec<(usize, Option<u64>)
 /// Climbs from `draw` through its callers while exactly one of them hands it
 /// the `&Scene` it got itself, in the same register. On 2.0.100825 that is the
 /// per-frame half of `DirectXRenderer::draw`, then `DirectXRenderer::draw`,
-/// then the window's `draw`, which only a vtable calls.
+/// then the window's `draw`, which only a vtable calls. It stops below a
+/// caller that reads a stack argument, since the detour forwards only the four
+/// register arguments.
 fn scene_entry<'ix>(ix: &'ix Index<'ix>, draw: Func<'ix>, scene: Reg) -> usize {
    let mut entry = draw;
    // A longer chain is no longer the renderer's.
@@ -1161,6 +1163,9 @@ fn scene_entry<'ix>(ix: &'ix Index<'ix>, draw: Func<'ix>, scene: Reg) -> usize {
       let Ok(caller) = callers.one("scene draw caller") else {
          break;
       };
+      if crate::locate::stack_arity(ix, &caller).is_some_and(|args| args > 4) {
+         break;
+      }
       entry = caller;
    }
    entry.start
