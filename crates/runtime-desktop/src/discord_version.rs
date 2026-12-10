@@ -239,10 +239,17 @@ fn compare(installed: &str, supported: &str) -> Option<Ordering> {
 }
 
 /// The `AppImage`'s version, from the desktop entry its runtime mounts at
-/// `APPDIR`, or the version `scripts/install-discord.sh` recorded.
+/// `APPDIR`, the version `scripts/install-discord.sh` recorded, or the one a
+/// distribution's package sets in `SUNBIRD_DISCORD_VERSION`.
 #[cfg(target_os = "linux")]
 pub fn installed() -> Option<String> {
-   appimage_version().or_else(crate::discord_update::managed_version)
+   appimage_version()
+      .or_else(crate::discord_update::managed_version)
+      .or_else(|| {
+         std::env::var("SUNBIRD_DISCORD_VERSION")
+            .ok()
+            .filter(|version| !version.is_empty())
+      })
 }
 
 #[cfg(target_os = "linux")]

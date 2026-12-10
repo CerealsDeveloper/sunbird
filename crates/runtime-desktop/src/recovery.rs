@@ -255,6 +255,10 @@ fn replace_launcher(home: &Path, launcher: &Path, expected: u32) -> Result<bool,
       }
       contents.join("MacOS/sunbird")
    } else {
+      // A distribution's package owns its launcher.
+      if !launcher.parent().is_some_and(writable) {
+         return Ok(false);
+      }
       launcher.to_path_buf()
    };
    let text = std::fs::read_to_string(&script)
@@ -287,7 +291,7 @@ fn replace_launcher(home: &Path, launcher: &Path, expected: u32) -> Result<bool,
    }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn writable(dir: &Path) -> bool {
    use std::os::unix::ffi::OsStrExt as _;
 
@@ -295,11 +299,6 @@ fn writable(dir: &Path) -> bool {
       // SAFETY: `path` is NUL-terminated and outlives the call.
       unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
    })
-}
-
-#[cfg(target_os = "linux")]
-const fn writable(_dir: &Path) -> bool {
-   true
 }
 
 /// `key`'s value in a launcher `sunbird-{linux,macos}.sh` generated, where
