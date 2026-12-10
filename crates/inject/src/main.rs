@@ -550,7 +550,7 @@ mod windows {
          let picked = match found.len() {
             0 => return Some(default_app(local)),
             1 => 0,
-            _ => pick(&found)?,
+            _ => pick(&found, &default_app(local))?,
          };
          let app = found.swap_remove(picked);
          save_app(home, &app);
@@ -598,8 +598,9 @@ mod windows {
    }
 
    /// Asks which of several Discord installs to start, by index. `None` when
-   /// the user declines them all.
-   fn pick(apps: &[PathBuf]) -> Option<usize> {
+   /// the user cancels. Without the task dialog it takes `default`, the
+   /// official installer's, when found, else the first, and says so.
+   fn pick(apps: &[PathBuf], default: &Path) -> Option<usize> {
       let labels: Vec<String> = apps
          .iter()
          .map(|app| {
@@ -610,19 +611,19 @@ mod windows {
          })
          .collect();
       match command_links(&labels) {
-         Choice::Picked(index) => return Some(index),
-         Choice::Declined => return None,
-         // Without Common Controls 6 there is no task dialog.
-         Choice::NoDialog => {},
+         Choice::Picked(index) => Some(index),
+         Choice::Declined => None,
+         Choice::NoDialog => {
+            let index = apps.iter().position(|app| app == default).unwrap_or(0);
+            alert(&format!(
+               "Sunbird found {} Discord Phoenix installs and starts the one in {}.\n\nRun the \
+                Sunbird installer with --discord <folder> to start another.",
+               apps.len(),
+               apps[index].display()
+            ));
+            Some(index)
+         },
       }
-      apps.iter().position(|app| {
-         ask(&format!(
-            "Sunbird found {} Discord Phoenix installs.\n\nStart Sunbird with the one in {}? No \
-             offers the next one.",
-            apps.len(),
-            app.display()
-         ))
-      })
    }
 
    /// What the user did with the picker.
