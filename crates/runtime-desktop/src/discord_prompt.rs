@@ -1,7 +1,9 @@
-//! Offers the pinned Discord build (`discord_update`) in a Discord dialog,
-//! once per pinned build: Later leaves it to the Updater tab's row, and only
-//! a newer pin asks again. A download started there shows its bar in that
-//! row, and a dialog asks for the restart once the build is ready.
+//! Brings the pinned Discord build (`discord_update`) in. With updates on it
+//! downloads by itself, since the launcher keeps the loader it has until that
+//! build is staged, and the restart installs both. With updates off a Discord
+//! dialog offers it once per pinned build: Later leaves it to the Updater
+//! tab's row, and only a newer pin asks again. Either download shows its bar
+//! in that row, and a dialog asks for the restart once the build is ready.
 
 use std::{
    sync::atomic::{
@@ -109,6 +111,20 @@ pub fn follow() {
    FOLLOWING.store(true, Ordering::Relaxed);
 }
 
+/// Downloads `distro` for the Sunbird update waiting on it, and asks for the
+/// restart once it is ready. A start that finds it still missing downloads it
+/// again.
+pub fn fetch(distro: Distro) {
+   log::info!(
+      "discord update: downloading Discord {} for Sunbird",
+      distro.version
+   );
+   follow();
+   if !discord_update::download_distro(distro) {
+      FOLLOWING.store(false, Ordering::Relaxed);
+   }
+}
+
 /// Offers `distro` unless it or a newer build was offered before. Blocks
 /// until it is answered.
 pub fn offer(distro: &Distro) {
@@ -149,7 +165,14 @@ pub fn changed(state: &State) {
          let title = format!("{label} is ready");
          // Asking blocks, and this runs on the download's thread.
          thread::spawn(move || {
-            match ask(&title, "Restart Discord to install it.", &["Restart", "Later"]) {
+            let body =
+               if phoenix_runtime::update::found().is_some_and(|found| found.loader.is_some()) {
+                  "Restart Discord to install it with the Sunbird update. Later installs both the \
+                   next time Discord starts."
+               } else {
+                  "Restart Discord to install it. Later installs it the next time Discord starts."
+               };
+            match ask(&title, body, &["Restart", "Later"]) {
                Answer::Pressed(0) => discord_update::restart(),
                Answer::NotShown => {
                   banner(&title, &format!("Restart Discord from {WHERE} to install it."));

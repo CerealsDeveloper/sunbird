@@ -1028,7 +1028,8 @@ mod windows {
    /// `None` when a newer launcher took over the start. A loader from another
    /// channel than the one `asked` or saved is replaced even with updates off,
    /// and a Discord build in `app` the newest loader no longer runs on gets
-   /// the one the site keeps for it.
+   /// the one the site keeps for it. One older than the channel's pin keeps
+   /// a loader that downloads that pin until it is staged.
    fn install(
       local: &Path,
       home: &Path,
@@ -1078,26 +1079,32 @@ mod windows {
             return Ok(false);
          }
          let build = crate::discord::effective(home, app);
-         let source = match build
+         let mapped = build
             .as_deref()
-            .and_then(|build| crate::loaders::mapped(&manifest, build, PLATFORM))
-         {
+            .and_then(|build| crate::loaders::mapped(&manifest, build, PLATFORM));
+         let source = if let Some(old) = mapped {
             // Both channels' site keeps it at its root.
-            Some(old) => {
-               Source {
-                  url:     format!("{root}/loaders/{}/{LOADER_ASSET}", old.release),
-                  version: old.version,
-                  crc:     old.crc,
-               }
-            },
-            None => {
-               Source {
-                  url:     format!("{site}/plugins/{LOADER_ASSET}"),
-                  version: loader_version(&manifest).context("version.json has no loader")?,
-                  crc:     listed_crc(&manifest, LOADER_ASSET)
-                     .context("version.json lists no CRC-32 for the loader")?,
-               }
-            },
+            Source {
+               url:     format!("{root}/loaders/{}/{LOADER_ASSET}", old.release),
+               version: old.version,
+               crc:     old.crc,
+            }
+         } else {
+            let version = loader_version(&manifest).context("version.json has no loader")?;
+            if !switching
+               && installed.trim() != version
+               && fetches_discord(&dll)
+               && let Some(pin) = waiting_for(&site, build.as_deref())
+            {
+               println!("keeping {} until Discord {pin} is staged", installed.trim());
+               return Ok(true);
+            }
+            Source {
+               url: format!("{site}/plugins/{LOADER_ASSET}"),
+               version,
+               crc: listed_crc(&manifest, LOADER_ASSET)
+                  .context("version.json lists no CRC-32 for the loader")?,
+            }
          };
          update(&source, home, &dll).map(|()| true)
       });
@@ -1112,6 +1119,28 @@ mod windows {
          },
          _ => Ok(Some(dll)),
       }
+   }
+
+   /// The Discord build `site`'s newest loader is released with, when
+   /// `build`, the one this start runs, is older. Sunbird downloads that build
+   /// in the background (`runtime-desktop/src/discord_update.rs`), and the
+   /// start that installs it brings the loader too, so a new loader never runs
+   /// on the Discord its release replaced. `None` offline or without a pin,
+   /// which takes the newest loader as before.
+   fn waiting_for(site: &str, build: Option<&str>) -> Option<String> {
+      let build = build?;
+      let pins = crate::http::text(&format!("{site}/discord.json"), Duration::from_secs(10)).ok()?;
+      let pin = crate::loaders::pinned(&pins, PLATFORM)?;
+      crate::loaders::older(build, pin).then(|| pin.to_owned())
+   }
+
+   /// Whether `dll` is a loader that downloads the pinned Discord by itself
+   /// (`runtime-desktop/src/discord_update.rs`), and so may be kept until it
+   /// has. An older one asks only once, so keeping it after that answer would
+   /// never update Sunbird again.
+   fn fetches_discord(dll: &Path) -> bool {
+      const MARK: &[u8] = b"sunbird-fetches-discord;";
+      fs::read(dll).is_ok_and(|bytes| bytes.windows(MARK.len()).any(|window| window == MARK))
    }
 
    /// Replaces `launcher` with the site's when its CRC-32 is not `expected`,

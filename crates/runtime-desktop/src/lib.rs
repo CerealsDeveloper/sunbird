@@ -1981,6 +1981,10 @@ fn install_update(
       return Ok(ready);
    }
    if !loader_is_installed(version) {
+      // The new loader runs with the Discord its release pins, which the
+      // restart installs together with it.
+      #[cfg(any(windows, target_os = "linux"))]
+      discord_update::stage_for_loader(&|step| slot.step(step))?;
       slot.step(format!("Downloading Sunbird {version}..."));
       recovery::install_loader(version, update)?;
       *INSTALLED_UPDATE

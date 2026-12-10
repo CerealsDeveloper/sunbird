@@ -1,11 +1,15 @@
 //! The Updater tab's Discord row: downloads the Discord build that
-//! `web/discord.json` pins for this OS (`distros`), only when asked and with
-//! its progress. The package is Discord's own, checked against the pinned size
-//! and SHA-256 and unpacked beside Discord, and the launcher puts it in place
-//! on the next start: on Windows into Discord's folder
-//! (`crates/inject/src/discord.rs`), on Linux in place of the folder
-//! `scripts/install-discord.sh` made (`scripts/sunbird-linux.sh`), the only
-//! Linux install that can be updated in place.
+//! `web/discord.json` pins for this OS (`distros`), with its progress. The
+//! package is Discord's own, checked against the pinned size and SHA-256 and
+//! unpacked beside Discord, and the launcher puts it in place on the next
+//! start: on Windows into Discord's folder (`crates/inject/src/discord.rs`), on
+//! Linux in place of the folder `scripts/install-discord.sh` made
+//! (`scripts/sunbird-linux.sh`), the only Linux install that can be updated in
+//! place. The launchers keep their loader while Discord is older than the pin,
+//! so with updates on a start downloads the pin by itself
+//! ([`offer_on_start`]), an in-app loader update stages it first
+//! ([`stage_for_loader`]), and the restart installs Discord and the new loader
+//! together.
 
 use std::{
    fmt::Write as _,
@@ -192,6 +196,13 @@ pub enum State {
    Failed(String),
 }
 
+/// Tells the launchers that this loader downloads the pin by itself
+/// ([`offer_on_start`]), so they may keep it while Discord is older than the
+/// pin. An older loader asks only once, so a launcher holding it after that
+/// answer would never update Sunbird again.
+#[used]
+static FETCHES_DISCORD: &str = "sunbird-fetches-discord;";
+
 static STATE: Mutex<State> = Mutex::new(State::Unchecked);
 static MANIFESTS: Mutex<ManifestState> = Mutex::new(ManifestState::Unchecked);
 static CANCEL: AtomicBool = AtomicBool::new(false);
@@ -313,14 +324,19 @@ pub fn check() {
    thread::spawn(|| set(pinned().unwrap_or_else(State::Failed)));
 }
 
-/// Checks on this thread at startup, and offers the pinned build in a
-/// notification when Discord is older (once per pinned build). True when it
-/// is downloadable, so no other notice needs to point at it.
+/// Checks on this thread at startup. When Discord is older than the pin,
+/// downloads it with updates on, since the launcher holds the newer loader
+/// back until it is staged, and otherwise offers it once per pinned build.
+/// True when it is downloadable, so no other notice needs to point at it.
 pub fn offer_on_start() -> bool {
    let Some(state) = check_here() else {
       return true;
    };
    match state {
+      State::Available(distro) if crate::config::load().auto_update => {
+         crate::discord_prompt::fetch(distro);
+         true
+      },
       State::Available(distro) => {
          crate::discord_prompt::offer(&distro);
          true
@@ -422,6 +438,43 @@ pub fn download() {
 /// Downloads and unpacks `distro`, false when a check or download is
 /// running.
 pub fn download_distro(distro: Distro) -> bool {
+   if !claim(&distro) {
+      return false;
+   }
+   thread::spawn(move || {
+      let _ = run(distro);
+   });
+   true
+}
+
+/// Brings the pinned build in before an in-app loader update installs the
+/// loader that needs it, waiting for a download already running. The
+/// launcher would hold that loader back otherwise, but this one is installed
+/// in place. Blocks, so it runs on the update's thread.
+pub fn stage_for_loader(step: &dyn Fn(String)) -> Result<(), String> {
+   while busy() {
+      step("Waiting for the Discord download...".to_owned());
+      thread::sleep(Duration::from_millis(500));
+   }
+   let Some(State::Available(distro)) = check_here() else {
+      // Current, staged, or unknown, which the launcher doesn't hold for
+      // either.
+      return Ok(());
+   };
+   step(format!(
+      "Downloading Discord {} ({:.0} MB)...",
+      distro.version,
+      mb(distro.size)
+   ));
+   if !claim(&distro) {
+      return Err("a Discord download started meanwhile, try again once it's done".to_owned());
+   }
+   let version = distro.version.clone();
+   run(distro).map_err(|err| format!("downloading Discord {version}: {err}"))
+}
+
+/// Marks `distro` as downloading, false when a check or download is running.
+fn claim(distro: &Distro) -> bool {
    {
       let mut state = lock();
       if matches!(
@@ -438,27 +491,30 @@ pub fn download_distro(distro: Distro) -> bool {
    }
    CANCEL.store(false, Ordering::Relaxed);
    phoenix_runtime::refresh_settings();
-   thread::spawn(move || {
-      let result = stage(&distro);
-      let canceled = CANCEL.load(Ordering::Relaxed);
-      if let Some(channel) = distro.switch {
-         crate::channel_gate::staged(channel, &distro.version, &result, canceled);
-      }
-      set(match result {
-         // A switch that couldn't be saved discarded the build.
-         Ok(()) if distro.switch.is_some() && !is_staged(&distro.version) => {
-            pinned().unwrap_or_else(State::Failed)
-         },
-         Ok(()) => State::Ready(distro.label),
-         Err(_) if canceled && distro.switch.is_some() => pinned().unwrap_or_else(State::Failed),
-         Err(_) if canceled => State::Available(distro),
-         Err(err) => {
-            log::warn!("discord update: {err}");
-            State::Failed(err)
-         },
-      });
-   });
    true
+}
+
+/// Downloads and unpacks a claimed `distro` on this thread.
+fn run(distro: Distro) -> Result<(), String> {
+   let result = stage(&distro);
+   let canceled = CANCEL.load(Ordering::Relaxed);
+   if let Some(channel) = distro.switch {
+      crate::channel_gate::staged(channel, &distro.version, &result, canceled);
+   }
+   set(match result.clone() {
+      // A switch that couldn't be saved discarded the build.
+      Ok(()) if distro.switch.is_some() && !is_staged(&distro.version) => {
+         pinned().unwrap_or_else(State::Failed)
+      },
+      Ok(()) => State::Ready(distro.label),
+      Err(_) if canceled && distro.switch.is_some() => pinned().unwrap_or_else(State::Failed),
+      Err(_) if canceled => State::Available(distro),
+      Err(err) => {
+         log::warn!("discord update: {err}");
+         State::Failed(err)
+      },
+   });
+   result
 }
 
 /// Queries live Phoenix manifests for all channels plus `discord.json`.

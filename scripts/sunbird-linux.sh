@@ -249,6 +249,27 @@ mapped() {
       }
       END { if (release != "" && version != "" && crc != "") print release, version, crc }'
 }
+# The Discord build discord.json on stdin pins for platform \$1, read the same
+# way from its pretty-printed distros (web/discord.json), skipping previous.
+pinned() {
+   awk -v key="\"\$1\":" '
+      { line = \$0; gsub(/[ \t\r]/, "", line) }
+      !map { if (line == "\"distros\":{") { map = 1; depth = 1 }; next }
+      {
+         if (depth == 1 && index(line, key) == 1) entry = 1
+         if (entry && depth == 2 && index(line, "\"version\":\"") == 1) { pin = substr(line, 12); sub(/".*/, "", pin); print pin; exit }
+         depth += gsub(/[{]/, "", line) - gsub(/[}]/, "", line)
+         if ((entry && depth == 1) || depth <= 0) exit
+      }'
+}
+# Whether Discord build \$1 is older than \$2, both dotted numbers.
+older() {
+   awk -v a="\$1" -v b="\$2" 'BEGIN {
+      n = split(a, x, "."); m = split(b, y, ".")
+      for (i = 1; i <= n || i <= m; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 < y[i] + 0)
+      exit 1
+   }'
+}
 # Sunbird's settings write this into the runtime's home; a loader that is
 # already here is kept when they turn updates off. --update always checks.
 conf="\${LIBDISCORD_DATA_DIR:-\${XDG_DATA_HOME:-\$HOME/.local/share}/discord-phoenix}/sunbird/launcher.conf"
@@ -339,6 +360,23 @@ case \$old in
       esac
       ;;
 esac
+# A Discord older than the channel's pin keeps the loader it has until
+# Sunbird's Updater tab stages that pin, so the start that swaps it in brings
+# the new loader too. Only a loader marked as downloading the pin by itself
+# (runtime-desktop/src/discord_update.rs) is kept, since an older one asks
+# only once, and only a folder install-discord.sh made can be staged.
+# Offline the newest loader comes as before.
+if [ "\$from" = "\$base/plugins/\$loader" ] && [ -n "\$version" ] && [ -n "\$build" ] &&
+   [ "\$have" = "\$channel" ] && grep -qaF 'sunbird-fetches-discord;' "\$home/libphoenix.so" 2>/dev/null &&
+   [ "\$root" != "\$discord" ] && [ -f "\$root/.install-discord" ] &&
+   [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; then
+   pin=\$(fetch --max-time 5 "\$base/discord.json" | pinned "\$platform")
+   case \$pin in *[!0-9.]* | .* | *.) pin= ;; esac
+   if [ -n "\$pin" ] && older "\$build" "\$pin"; then
+      echo "Keeping Sunbird \$(cat "\$home/version") until Discord \$pin is downloaded." >&2
+      version=
+   fi
+fi
 if [ -n "\$version" ] && [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; then
    # A captive portal's page would otherwise replace the loader, and ld.so
    # skips a preload it can't map, starting Discord without Sunbird.
