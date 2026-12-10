@@ -890,6 +890,12 @@ impl ModalState {
    }
 
    fn render_frame(&mut self, now: Instant) -> Option<RenderFrame> {
+      // A page that was replaced or uncovered rather than faded out leaves
+      // no closing snapshot, so nothing can draw its queued keys again and
+      // they are free from the first frame after it went.
+      if self.closing.is_none() {
+         flush_recycles();
+      }
       if let Some(active) = self.active.as_mut() {
          let (progress, animating) = match self.transition {
             Some(tr) => {
@@ -5085,7 +5091,7 @@ fn click_slices(mut lane: RawDiv, grab: usize, span: f32) -> RawDiv {
 /// [`crate::slider::step`] then follows like any other drag.
 unsafe fn track_press(
    data: *const u8,
-   _event: *const c_void,
+   event: *const c_void,
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
@@ -5094,7 +5100,14 @@ unsafe fn track_press(
    let _ = std::panic::catch_unwind(|| {
       // A press on the thumb is dispatched first, being drawn over these,
       // and takes the drag with it, so this answers only the bare track.
-      if phase == PHASE_BUBBLE && !crate::slider::sliding() && hovered(hitbox, window) {
+      // A right or middle press reports nothing: `jump` tells the plugin
+      // where the track was pressed as it happens, and only the button that
+      // works a control may do that.
+      if phase == PHASE_BUBBLE
+         && crate::double_click::primary_press(event)
+         && !crate::slider::sliding()
+         && hovered(hitbox, window)
+      {
          crate::slider::jump((data as usize).wrapping_sub(1));
       }
    });
@@ -5103,14 +5116,19 @@ unsafe fn track_press(
 /// Starts a thumb's drag, which [`crate::slider::step`] then follows.
 unsafe fn thumb_press(
    data: *const u8,
-   _event: *const c_void,
+   event: *const c_void,
    phase: u8,
    hitbox: *const c_void,
    window: *const c_void,
    _app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
-      if phase == PHASE_BUBBLE && hovered(hitbox, window) {
+      // A released thumb reports where it landed even when it did not move,
+      // so a drag the right button started would report as well.
+      if phase == PHASE_BUBBLE
+         && crate::double_click::primary_press(event)
+         && hovered(hitbox, window)
+      {
          crate::slider::start((data as usize).wrapping_sub(1));
       }
    });
