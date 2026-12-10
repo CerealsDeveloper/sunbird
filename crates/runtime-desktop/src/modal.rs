@@ -2953,6 +2953,10 @@ const WHITE_SPACE_NOWRAP: u8 = 1;
 const FLEX_NOWRAP: u8 = 0;
 const FLEX_WRAP: u8 = 1;
 const OVERFLOW_SCROLL: u8 = 3;
+/// Room above a slider for its value bubble. With a label row above it, the
+/// bubble rose 15px past a modal body's top edge (measured on Windows), so
+/// this clears that with a few pixels to spare.
+const SLIDER_BUBBLE_ROOM: f32 = 20.0;
 const POSITION_ABSOLUTE: u8 = 1;
 const DISPLAY_FLEX: u8 = 1;
 const ALIGN_CENTER: u8 = 4;
@@ -3841,8 +3845,17 @@ impl Tree<'_> {
          .collect::<Vec<_>>();
       // SAFETY: `entity` is a live `Entity<SliderState>` handle.
       let mut element = unsafe { gpui::hosted::slider(&id, (&raw const entity).cast(), &marks) }?;
+      // The value bubble draws about 40px above the thumb, outside the
+      // slider's box, and a modal's body clips it when the slider is its
+      // first row. Labeled marks hide the bubble, so those need no room.
+      let bubble = !marks.iter().any(|(_, label)| label.is_some());
       let mut wrap = gpui::raw_div()?;
-      gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
+      gpui::style_div(&mut wrap, |s| {
+         s.length(s.at.size[0], W_FULL);
+         if bubble {
+            s.length(s.at.padding[0], gpui_px(SLIDER_BUBBLE_ROOM));
+         }
+      });
       gpui::push_any(&mut wrap, &mut element).then_some(wrap)
    }
 
