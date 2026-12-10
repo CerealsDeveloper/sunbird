@@ -820,7 +820,15 @@ pub const LOCATORS: &[Locator] = &[
             Ok("arm64 not supported yet".to_owned())
          } else {
             let item = menu::message_context_menu(ix)?.layout.size;
-            menu::target_menus(ix, item).map(|menus| format!("{menus:x?}"))
+            // The runtime hooks whichever menus it finds, but a new build
+            // that loses one should still miss here.
+            let menus = menu::target_menus(ix, item)?;
+            for (what, menu) in
+               [("person", &menus.user), ("channel", &menus.channel), ("server", &menus.guild)]
+            {
+               menu.as_ref().map_err(|err| format!("{what} menu: {err}"))?;
+            }
+            Ok(format!("{menus:x?}"))
          }
       },
    },

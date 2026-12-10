@@ -880,24 +880,30 @@ fn channel_lookup(ix: &Index<'_>, func: usize, entry: Reg, depth: usize) -> Opti
    })
 }
 
-/// The menus Discord builds for one thing, a person or a channel, and the
-/// step that turns a builder's items into the menu it draws.
+/// A menu Discord builds for one thing, a person, a channel or a server,
+/// and the step that turns its items into the menu it draws.
 #[cfg(desktop_locators)]
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct TargetMenus {
-   /// Takes the person's id in the first argument after the return slot, by
+pub struct TargetMenu {
+   /// Takes the thing's id in the first argument after the return slot, by
    /// value.
-   pub user:    usize,
-   /// The same, with a channel's id.
-   pub channel: usize,
-   /// The same, with a server's id.
-   pub guild:   usize,
-   /// `fn(out, &Vec<MenuItem>)` for the user, channel and server menu in that
-   /// order. Unlike the message menu, which hands its `Vec<MenuItem>` back to
-   /// its caller, these convert it themselves, so a row has to be in the vec
-   /// before the step runs. Windows compiles one step for all three and Linux
-   /// one per menu, so the addresses repeat with the build.
-   pub rows:    [usize; 3],
+   pub build: usize,
+   /// `fn(out, &Vec<MenuItem>)`. Unlike the message menu, which hands its
+   /// `Vec<MenuItem>` back to its caller, these convert it themselves, so a
+   /// row has to be in the vec before the step runs. Windows compiles one
+   /// step for all three menus and Linux one per menu, so the addresses
+   /// repeat with the build.
+   pub rows:  usize,
+}
+
+/// The person, channel and server menus. Each is hooked on its own, since
+/// 101056 rebuilt the server menu on items of another type.
+#[cfg(desktop_locators)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct TargetMenus {
+   pub user:    Found<TargetMenu>,
+   pub channel: Found<TargetMenu>,
+   pub guild:   Found<TargetMenu>,
 }
 
 /// The one builder that loads every one of `ids`, the ids Discord gives its
@@ -1088,27 +1094,30 @@ pub fn target_menus(ix: &Index<'_>, item_size: usize) -> Found<TargetMenus> {
    if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
       return Err("target context menus are x86-64 only".to_owned());
    }
-   let user = target_menu(ix, "user", &[b"GuildUserContextMenu", b"DMUserContextMenu"])?;
-   let channel = target_menu(ix, "channel", &[
-      b"COLLAPSE_ALL_CATEGORIES",
-      b"EDIT_CHANNEL",
-      b"COPY_ID_CHANNEL",
-   ])?;
-   let guild = target_menu(ix, "server", &[
-      b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
-      b"MOVE_TO_MENU",
-      b"REPORT_SERVER_NO_NAME",
-   ])?;
-   Ok(TargetMenus {
-      user,
-      channel,
-      guild,
-      rows: [
-         menu_rows(ix, user, item_size)?,
-         menu_rows(ix, channel, item_size)?,
-         menu_rows(ix, guild, item_size)?,
-      ],
-   })
+   let menu = |what: &str, ids: &[&[u8]]| {
+      let build = target_menu(ix, what, ids)?;
+      Ok(TargetMenu {
+         build,
+         rows: menu_rows(ix, build, item_size)?,
+      })
+   };
+   let menus = TargetMenus {
+      user:    menu("user", &[b"GuildUserContextMenu", b"DMUserContextMenu"]),
+      channel: menu("channel", &[
+         b"COLLAPSE_ALL_CATEGORIES",
+         b"EDIT_CHANNEL",
+         b"COPY_ID_CHANNEL",
+      ]),
+      guild:   menu("server", &[
+         b"GUILD_SERVER_LOCKDOWN_CONTEXT_MENU_LOCK",
+         b"MOVE_TO_MENU",
+         b"REPORT_SERVER_NO_NAME",
+      ]),
+   };
+   match (&menus.user, &menus.channel, &menus.guild) {
+      (Err(user), Err(channel), Err(guild)) => Err(format!("{user}; {channel}; {guild}")),
+      _ => Ok(menus),
+   }
 }
 
 /// Mana's icon names in id order: a `MenuItem`'s icon is the index of its
