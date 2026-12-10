@@ -1417,6 +1417,18 @@ pub fn transport_arc(ix: &Index<'_>, http: &HttpTransport) -> Found<usize> {
          found.push(vtable);
       }
    }
+   // Codegen units that each built the transport keep their own copy of its vtable, holding
+   // the same `send`, size and alignment, so any copy describes the `Arc` alike.
+   let layout = |vtable: usize| {
+      (
+         ix.image.read_usize(vtable + 8),
+         ix.image.read_usize(vtable + 16),
+      )
+   };
+   found.sort_unstable();
+   if found.iter().all(|&vtable| layout(vtable) == layout(found[0])) {
+      found.truncate(1);
+   }
    crate::only(found, "transport vtables built in an Arc")
 }
 
