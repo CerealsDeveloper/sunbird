@@ -12,6 +12,7 @@ members  = [
   "ctrl-enter-send",
   "dearrow",
   "desktop-themes",
+  "floating-panel-demo-wasm",
   "disable-call-idle",
   "emoji-spam",
   "example",
