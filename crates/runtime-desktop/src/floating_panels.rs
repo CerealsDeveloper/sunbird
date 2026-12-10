@@ -21,10 +21,7 @@ use std::{
       },
    },
    thread,
-   time::{
-      Duration,
-      Instant,
-   },
+   time::Duration,
 };
 
 use phoenix_runtime::{
@@ -120,16 +117,11 @@ struct Drag {
 
 static FLOATING_PANELS: Mutex<Vec<FloatingPanel>> = Mutex::new(Vec::new());
 static DRAG: Mutex<Option<Drag>> = Mutex::new(None);
-/// When a press last landed on a control inside a card. A card that drags
-/// anywhere hears a press after the control under the pointer does, since the
-/// bubble phase runs innermost first, so a reading left here leaves that
-/// press to the control. Read once and only while fresh, because a control
-/// that keeps the press to itself leaves its reading behind.
-static CONTROL_PRESS: Mutex<Option<Instant>> = Mutex::new(None);
-/// How long a control's press stands between the card and a drag. The
-/// listeners of one press run microseconds apart, so this only has to outlive
-/// a dispatch: a later press on the header still drags the panel.
-const CONTROL_PRESS_WINDOW: Duration = Duration::from_millis(10);
+/// Whether the press being dispatched landed on a control inside a card. A
+/// card that drags anywhere hears a press after the control under the
+/// pointer does, since the bubble phase runs innermost first, so a mark left
+/// here leaves that press to the control.
+static CONTROL_PRESS: AtomicBool = AtomicBool::new(false);
 /// Whether [`pump_drag`] already has a thread forcing frames.
 static PUMPING: AtomicBool = AtomicBool::new(false);
 /// A drag's frame interval where frames have to be forced, near 60 Hz.
@@ -195,15 +187,21 @@ pub fn leave_press_to_control(div: &mut RawDiv) {
    }
 }
 
-/// Whether the press being dispatched now landed on a control first. Read
-/// rather than taken: one press reaches the header's listener and the card's
-/// (a panel dragged anywhere), and both have to leave it alone. The window
-/// is what keeps a mark from standing into the next press.
+/// Whether the press being dispatched landed on a control first. Read rather
+/// than taken, because one press reaches the header's listener and the card's
+/// (a panel dragged anywhere) and both have to leave it alone. What keeps a
+/// mark out of the next press is [`clear_control_press`], which GPUI runs for
+/// every press before any listener reads one.
 fn control_pressed() -> bool {
-   CONTROL_PRESS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .is_some_and(|at| at.elapsed() < CONTROL_PRESS_WINDOW)
+   CONTROL_PRESS.load(Ordering::Relaxed)
+}
+
+/// Forgets a control's mark, in the capture phase that opens a press. GPUI
+/// offers every mouse-down listener both phases of every press, whether or
+/// not the pointer is over it, so the mark a press leaves cannot reach the
+/// next one: capture runs before any bubble listener reads it.
+fn clear_control_press() {
+   CONTROL_PRESS.store(false, Ordering::Relaxed);
 }
 
 /// How wide a floating panel's card is drawn.
@@ -931,8 +929,10 @@ unsafe fn control_press(
    _app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
-      if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
-         *CONTROL_PRESS.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+      if phase == crate::modal::PHASE_CAPTURE {
+         clear_control_press();
+      } else if crate::modal::hovered(hitbox, window) {
+         CONTROL_PRESS.store(true, Ordering::Relaxed);
       }
    });
 }
@@ -947,7 +947,9 @@ unsafe fn drag_press(
    _app: *mut u8,
 ) {
    let _ = std::panic::catch_unwind(|| {
-      if phase == crate::modal::PHASE_BUBBLE && crate::modal::hovered(hitbox, window) {
+      if phase == crate::modal::PHASE_CAPTURE {
+         clear_control_press();
+      } else if crate::modal::hovered(hitbox, window) {
          begin_drag(data as u64);
       }
    });
