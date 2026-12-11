@@ -279,6 +279,12 @@ fn check(
                locate::windows_restart_script(image).map(at),
             );
          }
+         if macho {
+            report(
+               "relaunch",
+               locate::macos::relaunch(ix).map(|found| format!("{found:x?}")),
+            );
+         }
          let http = locate::http::http_transport(ix);
          report(
             "http transport",
@@ -566,8 +572,8 @@ fn check(
                locate::macos::pages_under_frame(ix).map(at),
             );
             report(
-               "relaunch script",
-               locate::macos::relaunch_script(ix).map(at),
+               "relaunch",
+               locate::macos::relaunch(ix).map(|found| format!("{found:x?}")),
             );
          } else if image.format != Format::Pe {
             report(
