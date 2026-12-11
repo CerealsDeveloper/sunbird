@@ -406,21 +406,6 @@ fn check(
          );
          let header = locate::header::message_header(ix);
          report(
-            "header text",
-            header
-               .as_ref()
-               .map_err(|_| "needs the message header".to_owned())
-               .and_then(|header| locate::header::node_text(ix, header))
-               .map(|text| {
-                  format!(
-                     "node_new {}, text_color {}, push_text {}",
-                     at(text.new),
-                     at(text.color),
-                     at(text.push)
-                  )
-               }),
-         );
-         report(
             "header name style",
             header
                .as_ref()

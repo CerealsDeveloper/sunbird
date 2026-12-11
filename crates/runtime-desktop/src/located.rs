@@ -383,6 +383,18 @@ pub static STREAM_QUALITY: Locator<StreamQuality> =
    Locator::new("stream::stream_quality", |ix| stream::stream_quality(ix));
 pub static SERVER_TOOLTIP: Locator<Tooltip> =
    Locator::new("server_tooltip::tooltip", |ix| server_tooltip::tooltip(ix));
+pub static HEADER: Locator<locate::header::MessageHeader> =
+   Locator::new("header::message_header", |ix| locate::header::message_header(ix));
+/// Read before the arm64 header hooks rewrite `child_node` and the producer.
+pub static HEADER_TEXT: Locator<locate::header::NodeText> =
+   Locator::new("header::node_text", |ix| {
+      locate::header::node_text(ix, &HEADER.get(ix)?)
+   });
+#[cfg(x86_desktop)]
+pub static NAME_STYLE: Locator<locate::header::NameStyle> =
+   Locator::new("header::name_style", |ix| {
+      locate::header::name_style(ix, &HEADER.get(ix)?)
+   });
 pub static MESSAGE_ROW: Locator<MessageRow> =
    Locator::new("message::message_row", |ix| message::message_row(ix));
 pub static SCALE_FADE: Locator<ScaleFade> =
@@ -459,6 +471,10 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &SERVER_TOOLTIP,
       #[cfg(x86_desktop)]
       &MESSAGE_ROW,
+      #[cfg(any(x86_desktop, target_os = "macos"))]
+      &HEADER_TEXT,
+      #[cfg(x86_desktop)]
+      &NAME_STYLE,
       // Reads the server list entry's body, which `server_list` hooks.
       &FOLDER_GRID,
    ];
