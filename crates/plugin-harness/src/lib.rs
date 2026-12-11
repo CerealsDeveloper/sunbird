@@ -18,6 +18,7 @@ pub use app::{
    Action,
    Api,
    App,
+   Banner,
    Button,
    Change,
    Channel,
@@ -27,13 +28,18 @@ pub use app::{
    Method,
    Panel,
    Posted,
+   Read,
    Received,
    Routine,
    Server,
    User,
+   UserAction,
    run,
 };
-pub use discord::Reply;
+pub use discord::{
+   Device,
+   Reply,
+};
 pub use probe::{
    Report,
    canary,

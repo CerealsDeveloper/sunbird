@@ -213,8 +213,8 @@ impl Session {
       Ok(taken)
    }
 
-   /// The payload Discord took from the last [`Session::receive`], as the
-   /// plugin left it. `None` when the plugin kept the event from Discord.
+   /// The oldest payload Discord took and this has not returned yet, as the
+   /// plugin left it. `None` once there is none left.
    #[must_use]
    pub fn taken(&self) -> Option<String> {
       let mut payload = vec![0; 1 << 16];

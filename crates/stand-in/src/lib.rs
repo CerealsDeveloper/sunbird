@@ -9,6 +9,7 @@
 //! gateway frame `{"t": EVENT, "d": {...}}` and dispatching it.
 
 use std::{
+   collections::VecDeque,
    ffi::c_void,
    hint::black_box,
    slice,
@@ -195,8 +196,9 @@ extern "C" fn message_delete(
    OK
 }
 
-/// The payload the last [`accept`] took, as the hooks before it left it.
-static TAKEN: Mutex<String> = Mutex::new(String::new());
+/// The payloads [`accept`] took, oldest first, as the hooks before it left
+/// them.
+static TAKEN: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
 /// Accepts any payload, for the events [`stand_in_gateway_events`] adds.
 extern "C" fn accept(_store: *mut Store, event: *const Event, _ctx: *mut c_void) -> HandlerResult {
@@ -204,28 +206,26 @@ extern "C" fn accept(_store: *mut Store, event: *const Event, _ctx: *mut c_void)
    let Some(data) = (unsafe { (*event).data.as_str() }).filter(|data| !data.is_empty()) else {
       return bad_payload();
    };
-   data.clone_into(
-      &mut TAKEN
-         .lock()
-         .unwrap_or_else(std::sync::PoisonError::into_inner),
-   );
+   TAKEN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .push_back(data.to_owned());
    OK
 }
 
-/// Moves the payload the last added event's handler took into `out` and
-/// returns its length, 0 when no handler took one since the last call or it
-/// is longer than `cap`.
+/// Moves the oldest payload an added event's handler took into `out` and
+/// returns its length, 0 when none is left or it is longer than `cap`.
 ///
 /// # Safety
 ///
 /// `out` points at `cap` writable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn stand_in_gateway_taken(out: *mut u8, cap: usize) -> usize {
-   let taken = std::mem::take(
-      &mut *TAKEN
-         .lock()
-         .unwrap_or_else(std::sync::PoisonError::into_inner),
-   );
+   let taken = TAKEN
+      .lock()
+      .unwrap_or_else(std::sync::PoisonError::into_inner)
+      .pop_front()
+      .unwrap_or_default();
    if taken.len() > cap {
       return 0;
    }

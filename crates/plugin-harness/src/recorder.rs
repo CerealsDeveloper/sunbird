@@ -23,6 +23,7 @@ use std::{
 
 use phoenix_hook::image::Image;
 use phoenix_runtime::{
+   BannerPicture,
    ButtonSpec,
    ChoiceSpec,
    CommandRefusal,
@@ -99,6 +100,8 @@ struct State {
    /// The links the plugins opened in the browser.
    opened:   Vec<String>,
    copied:   Vec<String>,
+   /// The banners the plugins showed, as title and body.
+   banners:  Vec<(String, String)>,
    /// The themes and fonts the plugins have on.
    looks:    Vec<(u64, Look)>,
    /// The tweaks the plugins hold.
@@ -203,6 +206,7 @@ impl Recorder {
             toasts:   Vec::new(),
             opened:   Vec::new(),
             copied:   Vec::new(),
+            banners:  Vec::new(),
             looks:    Vec::new(),
             tweaks:   Vec::new(),
             hidden:   Vec::new(),
@@ -292,6 +296,10 @@ impl Recorder {
 
    pub fn looks(&self) -> Vec<Look> {
       self.with(|state| state.looks.iter().map(|(_, look)| look.clone()).collect())
+   }
+
+   pub fn banners(&self) -> Vec<(String, String)> {
+      self.with(|state| state.banners.clone())
    }
 
    pub fn opened(&self) -> Vec<String> {
@@ -394,14 +402,21 @@ impl Platform for Recorder {
          String::from_utf8_lossy(&body)
       ));
       let request = Api::parse(method, path, &body).ok_or(DiscordError::Unsupported)?;
-      if request == Api::FavoriteGifs {
+      let read = match request {
+         Api::FavoriteGifs => Some(self.with(|state| state.discord.favorites_reply())),
+         Api::ServerCounts => Some(self.with(|state| state.discord.counted_reply())),
+         Api::Sessions => Some(self.with(|state| state.discord.sessions_reply())),
+         _ => None,
+      };
+      if let Some(body) = read {
          return Ok(Response {
-            status:  200,
+            status: 200,
             headers: Vec::new(),
-            body:    self.with(|state| state.discord.favorites_reply()),
+            body,
          });
       }
 
+      let answer = request.answer();
       let status = self.with(|state| {
          let status = state
             .replies
@@ -412,10 +427,11 @@ impl Platform for Recorder {
          state.requests.push(request);
          status
       });
+      let status = status.ok_or(DiscordError::NoSession)?;
       Ok(Response {
-         status:  i32::from(status.ok_or(DiscordError::NoSession)?),
+         status:  i32::from(status),
          headers: Vec::new(),
-         body:    Vec::new(),
+         body:    if status == 200 { answer } else { Vec::new() },
       })
    }
 
@@ -492,6 +508,19 @@ impl Platform for Recorder {
 
    fn notify(&self, _notice: Notice<'_>) {
       record("notify".to_owned());
+   }
+
+   fn banner(
+      &self,
+      plugin: &str,
+      title: &str,
+      body: Option<&str>,
+      _sticky: bool,
+      _picture: Option<BannerPicture<'_>>,
+   ) {
+      record(format!("banner {plugin:?} {title:?} {body:?}"));
+      let banner = (title.to_owned(), body.unwrap_or_default().to_owned());
+      self.with(|state| state.banners.push(banner));
    }
 
    fn action_added(&self, action: &WasmAction) -> Result<(), UiRefusal> {

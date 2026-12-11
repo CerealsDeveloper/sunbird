@@ -170,6 +170,11 @@ pub fn probe(shell: &str, token: &str) -> Result<Report, Error> {
          Some(command(r#"{"type":"get_settings"}"#)?),
       ),
       (
+         Reply::GetLocale,
+         "get_locale",
+         Some(command(r#"{"type":"get_locale"}"#)?),
+      ),
+      (
          Reply::ListRelationships,
          "list_relationships",
          Some(command(

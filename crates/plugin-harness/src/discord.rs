@@ -16,6 +16,7 @@ use std::{
    borrow::Cow,
    collections::BTreeSet,
    fmt,
+   iter,
    path::Path,
    str::FromStr,
 };
@@ -51,6 +52,8 @@ struct Server {
    muted:    bool,
    channels: Vec<u64>,
    members:  Vec<(u64, Member)>,
+   /// How many members it has, and how many of them are online.
+   counts:   (u64, u64),
 }
 
 #[derive(Default)]
@@ -58,6 +61,23 @@ struct Member {
    nick:      Option<String>,
    /// When their timeout ends, as Discord stamps it.
    timed_out: Option<String>,
+}
+
+/// A device the account is signed in on, as Discord's device list has it.
+/// Discord leaves out what it does not know, here the empty ones.
+#[derive(Clone, Copy, Serialize)]
+pub struct Device {
+   #[serde(skip_serializing_if = "str::is_empty")]
+   pub os:     &'static str,
+   #[serde(rename = "platform", skip_serializing_if = "str::is_empty")]
+   pub client: &'static str,
+   #[serde(rename = "location", skip_serializing_if = "str::is_empty")]
+   pub place:  &'static str,
+}
+
+/// The username `user` gets.
+pub fn username(user: u64) -> String {
+   format!("user{user}")
 }
 
 /// Ids count up from here, clear of the ones tests make up.
@@ -68,14 +88,20 @@ pub struct Discord {
    servers:   Vec<(u64, Server)>,
    channels:  Vec<(u64, Channel)>,
    users:     Vec<u64>,
+   /// The display names of the users who set one.
+   shown_as:  Vec<(u64, String)>,
    /// The channel on screen.
    open:      Option<u64>,
+   /// The other devices the account is signed in on.
+   devices:   Vec<Device>,
    /// The URLs of the account's favorite GIFs, in the picker's order.
    favorites: Vec<String>,
    /// The friends who are online.
    online:    Vec<u64>,
    /// Others do not see what the account plays.
    hidden:    bool,
+   /// The language Discord is set to, American English when empty.
+   language:  String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -103,6 +129,20 @@ struct MuteState {
 #[derive(Serialize, Deserialize)]
 struct MuteSettings {
    state: MuteState,
+}
+
+/// What `get_locale` answers.
+#[derive(Serialize, Deserialize)]
+struct Locale {
+   locale: String,
+}
+
+/// A server as `GET /users/@me/guilds?with_counts=true` lists one.
+#[derive(Serialize)]
+struct Counted {
+   id:                         String,
+   approximate_member_count:   u64,
+   approximate_presence_count: u64,
 }
 
 /// The settings `get_settings` answers with that this Discord plays.
@@ -139,6 +179,7 @@ enum Command {
    ListUnreadChannels,
    GuildMuteSettings { guild_id: String },
    AckGuilds { guild_ids: Vec<String> },
+   GetLocale,
    GetSettings,
    SetSetting { key: SettingKey, value: bool },
    ListRelationships { filter: RelationshipFilter },
@@ -152,6 +193,7 @@ pub enum Reply {
    GuildMuteSettings,
    GetSettings,
    ListRelationships,
+   GetLocale,
 }
 
 impl FromStr for Reply {
@@ -163,6 +205,7 @@ impl FromStr for Reply {
          "list_unread_channels" => Ok(Self::ListUnreadChannels),
          "guild_mute_settings" => Ok(Self::GuildMuteSettings),
          "get_settings" => Ok(Self::GetSettings),
+         "get_locale" => Ok(Self::GetLocale),
          "list_relationships" => Ok(Self::ListRelationships),
          _ => Err(()),
       }
@@ -217,6 +260,10 @@ impl Reply {
          },
          Self::GetSettings => {
             serde_ignored::deserialize::<_, _, Answer<Settings>>(json, &mut seen)
+               .map_err(|err| Drift::of(&err))?;
+         },
+         Self::GetLocale => {
+            serde_ignored::deserialize::<_, _, Answer<Locale>>(json, &mut seen)
                .map_err(|err| Drift::of(&err))?;
          },
          Self::ListRelationships => {
@@ -353,8 +400,70 @@ impl Discord {
       !self.hidden
    }
 
+   pub fn set_language(&mut self, language: &str) {
+      language.clone_into(&mut self.language);
+   }
+
+   pub fn set_counts(&mut self, server: u64, members: u64, online: u64) {
+      if let Some((_, server)) = self.servers.iter_mut().find(|(id, _)| *id == server) {
+         server.counts = (members, online);
+      }
+   }
+
+   /// What `GET /users/@me/guilds?with_counts=true` answers.
+   pub fn counted_reply(&self) -> Vec<u8> {
+      let servers = self
+         .servers
+         .iter()
+         .map(|(id, server)| {
+            Counted {
+               id:                         id.to_string(),
+               approximate_member_count:   server.counts.0,
+               approximate_presence_count: server.counts.1,
+            }
+         })
+         .collect::<Vec<Counted>>();
+      serde_json::to_vec(&servers).unwrap_or_default()
+   }
+
    pub fn favorite(&mut self, url: &str) {
       self.favorites.push(url.to_owned());
+   }
+
+   pub fn sign_in(&mut self, device: Device) {
+      self.devices.push(device);
+   }
+
+   /// What `GET /auth/sessions` answers: this device, then the others.
+   pub fn sessions_reply(&self) -> Vec<u8> {
+      #[derive(Serialize)]
+      struct Sessions<'discord> {
+         user_sessions: Vec<Session<'discord>>,
+      }
+      #[derive(Serialize)]
+      struct Session<'discord> {
+         id_hash:     String,
+         client_info: &'discord Device,
+      }
+
+      let here = Device {
+         os:     "Linux",
+         client: "Discord Client",
+         place:  "",
+      };
+      let devices = iter::once(&here).chain(&self.devices);
+      let sessions = Sessions {
+         user_sessions: devices
+            .enumerate()
+            .map(|(at, device)| {
+               Session {
+                  id_hash:     format!("session{at}"),
+                  client_info: device,
+               }
+            })
+            .collect(),
+      };
+      serde_json::to_vec(&sessions).unwrap_or_default()
    }
 
    /// What `GET /users/@me/settings-proto/2` answers: the account's
@@ -391,6 +500,7 @@ impl Discord {
          muted:    false,
          channels: Vec::new(),
          members:  Vec::new(),
+         counts:   (0, 0),
       }));
       id
    }
@@ -399,6 +509,10 @@ impl Discord {
       let id = self.next();
       self.users.push(id);
       id
+   }
+
+   pub fn show_as(&mut self, user: u64, name: &str) {
+      self.shown_as.push((user, name.to_owned()));
    }
 
    /// What `user` is in `server`, joining it first.
@@ -440,8 +554,13 @@ impl Discord {
       for user in &self.users {
          rows.push(Row::new(Table::Users, cache::key(*user), &cache::User {
             id:            user.to_string(),
-            username:      format!("user{user}"),
-            global_name:   None,
+            username:      username(*user),
+            global_name:   self
+               .shown_as
+               .iter()
+               .rev()
+               .find(|(known, _)| known == user)
+               .map(|(_, name)| name.clone()),
             discriminator: "0".to_owned(),
             bot:           false,
             system:        false,
@@ -656,6 +775,16 @@ impl Discord {
          Command::AckGuilds { guild_ids } => {
             self.ack(&guild_ids);
             return Some("null".to_owned());
+         },
+         Command::GetLocale => {
+            let locale = if self.language.is_empty() {
+               "en-US"
+            } else {
+               &self.language
+            };
+            serde_json::to_string(&Locale {
+               locale: locale.to_owned(),
+            })
          },
          Command::GetSettings => {
             serde_json::to_string(&Settings {
