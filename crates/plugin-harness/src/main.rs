@@ -13,11 +13,20 @@
 //!
 //! With a plugin's name as a fifth argument it starts that plugin alone and
 //! prints every platform call it made.
+//!
+//! `plugin-harness contract <command>` reads a real client's answer to
+//! libdiscord's `<command>` on stdin and checks it against the reply the
+//! harness's Discord plays. It prints the fields the client sends that the
+//! harness lacks, and exits 1 when the answer no longer fits.
 
 use std::{
    collections::BTreeMap,
    env,
    fs,
+   io::{
+      self,
+      Read as _,
+   },
    num::NonZero,
    path::{
       Path,
@@ -47,15 +56,18 @@ use phoenix_runtime::PluginState;
 use plugin_harness::{
    Host,
    Paths,
+   Reply,
    Session,
 };
 
-const USAGE: &str = "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> [plugin]";
+const USAGE: &str = "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> \
+                     [plugin]\n       plugin-harness contract <command>";
 
 fn main() -> misstep::Result<ExitCode> {
    misstep::install_panic_hook();
    let args = env::args().skip(1).collect::<Vec<String>>();
    match args.as_slice() {
+      [contract, command] if contract == "contract" => check(command),
       [_, _, plugins, host] => every(&args, Path::new(plugins), host),
       [stand_in, events, plugins, host, name] => {
          let host = host.parse::<Host>().ok().context(USAGE)?;
@@ -67,6 +79,33 @@ fn main() -> misstep::Result<ExitCode> {
          one(&paths, host, name)
       },
       _ => bail!("{USAGE}"),
+   }
+}
+
+/// Checks the answer to `command` on stdin against the harness's reply.
+fn check(command: &str) -> misstep::Result<ExitCode> {
+   let reply = command.parse::<Reply>().ok().context(USAGE)?;
+   let mut answer = String::new();
+   io::stdin().read_to_string(&mut answer)?;
+
+   match reply.check(&answer) {
+      Ok(extra) => {
+         for field in extra {
+            println!("{command} also sends {field}");
+         }
+         Ok(ExitCode::SUCCESS)
+      },
+      Err(err) => {
+         // Any other message of serde's can quote the answer.
+         let message = err.to_string();
+         let what = message
+            .split(" at line ")
+            .next()
+            .filter(|what| what.starts_with("missing field"))
+            .map_or_else(|| format!("{:?}", err.classify()), str::to_owned);
+         println!("{command} no longer fits: {what} (column {})", err.column());
+         Ok(ExitCode::FAILURE)
+      },
    }
 }
 

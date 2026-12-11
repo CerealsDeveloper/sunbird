@@ -278,9 +278,10 @@ impl Platform for Recorder {
       })
    }
 
-   fn query(&self, _database: &Path, sql: &str, _args: &[String]) -> Result<Rows, StoreError> {
+   fn query(&self, database: &Path, sql: &str, args: &[String]) -> Result<Rows, StoreError> {
       record(format!("query {sql}"));
-      Err(StoreError::NotStarted)
+      self.with(|state| state.discord.save(database))?;
+      phoenix_runtime::store::sqlite(database, sql, args)
    }
 
    fn discord(

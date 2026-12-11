@@ -4,10 +4,34 @@
 //! `list_unread_channels` leaves out a muted channel and every channel of a
 //! muted server, pinged or not, while `list_guilds` still counts their
 //! mentions and `ack_guilds` clears them.
+//!
+//! What the account sees is also what the plugins' SQL finds in its cache
+//! ([`Discord::save`]).
+//!
+//! The replies are the structs a real client's replies are checked against
+//! ([`Reply::check`]), so this Discord cannot drift from a pinned build's
+//! shapes unseen.
 
+use std::{
+   borrow::Cow,
+   collections::BTreeSet,
+   path::Path,
+   str::FromStr,
+};
+
+use phoenix_runtime::store::StoreError;
 use serde::{
    Deserialize,
    Serialize,
+};
+
+use crate::{
+   cache::{
+      self,
+      Row,
+      Table,
+   },
+   recorder::ACCOUNT,
 };
 
 #[derive(Default)]
@@ -21,6 +45,14 @@ struct Server {
    name:     String,
    muted:    bool,
    channels: Vec<u64>,
+   members:  Vec<(u64, Member)>,
+}
+
+#[derive(Default)]
+struct Member {
+   nick:      Option<String>,
+   /// When their timeout ends, as Discord stamps it.
+   timed_out: Option<String>,
 }
 
 /// Ids count up from here, clear of the ones tests make up.
@@ -30,30 +62,32 @@ const FIRST: u64 = 1_000_000;
 pub struct Discord {
    servers:  Vec<(u64, Server)>,
    channels: Vec<(u64, Channel)>,
+   users:    Vec<u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Guild<'discord> {
    id:       String,
-   name:     &'discord str,
+   #[serde(borrow)]
+   name:     Cow<'discord, str>,
    unread:   bool,
    mentions: u32,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct Unread {
    channel_id: String,
    guild_id:   Option<String>,
    mentions:   u32,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct MuteState {
    muted:   bool,
    expired: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct MuteSettings {
    state: MuteState,
 }
@@ -68,9 +102,79 @@ enum Command {
    AckGuilds { guild_ids: Vec<String> },
 }
 
+/// A command whose reply this Discord plays.
+#[derive(Clone, Copy, Debug)]
+pub enum Reply {
+   ListGuilds,
+   ListUnreadChannels,
+   GuildMuteSettings,
+}
+
+impl FromStr for Reply {
+   type Err = ();
+
+   fn from_str(name: &str) -> Result<Self, ()> {
+      match name {
+         "list_guilds" => Ok(Self::ListGuilds),
+         "list_unread_channels" => Ok(Self::ListUnreadChannels),
+         "guild_mute_settings" => Ok(Self::GuildMuteSettings),
+         _ => Err(()),
+      }
+   }
+}
+
+/// What a client wraps a command's reply in.
+#[derive(Deserialize)]
+struct Answer<T> {
+   #[expect(dead_code, reason = "parsed to check its shape")]
+   ok: T,
+}
+
+impl Reply {
+   /// Checks `reply`, a real client's whole answer to this command, against
+   /// the struct this Discord answers with. Returns the fields the client
+   /// sends that the struct lacks, with `*` for a list's items.
+   ///
+   /// # Errors
+   ///
+   /// When the reply no longer parses as the struct, so a field this Discord
+   /// plays is gone, renamed or of another type.
+   pub fn check(self, reply: &str) -> Result<BTreeSet<String>, serde_json::Error> {
+      let mut extra = BTreeSet::new();
+      let mut seen = |path: serde_ignored::Path<'_>| {
+         let path = path
+            .to_string()
+            .split('.')
+            .map(|part| {
+               if part.bytes().all(|byte| byte.is_ascii_digit()) {
+                  "*"
+               } else {
+                  part
+               }
+            })
+            .collect::<Vec<&str>>()
+            .join(".");
+         extra.insert(path);
+      };
+      let json = &mut serde_json::Deserializer::from_str(reply);
+      match self {
+         Self::ListGuilds => {
+            serde_ignored::deserialize::<_, _, Answer<Vec<Guild<'_>>>>(json, &mut seen)?;
+         },
+         Self::ListUnreadChannels => {
+            serde_ignored::deserialize::<_, _, Answer<Vec<Unread>>>(json, &mut seen)?;
+         },
+         Self::GuildMuteSettings => {
+            serde_ignored::deserialize::<_, _, Answer<MuteSettings>>(json, &mut seen)?;
+         },
+      }
+      Ok(extra)
+   }
+}
+
 impl Discord {
    const fn next(&self) -> u64 {
-      FIRST + (self.servers.len() + self.channels.len()) as u64
+      FIRST + (self.servers.len() + self.channels.len() + self.users.len()) as u64
    }
 
    pub fn add_server(&mut self) -> u64 {
@@ -79,8 +183,110 @@ impl Discord {
          name:     format!("server {}", self.servers.len() + 1),
          muted:    false,
          channels: Vec::new(),
+         members:  Vec::new(),
       }));
       id
+   }
+
+   pub fn add_user(&mut self) -> u64 {
+      let id = self.next();
+      self.users.push(id);
+      id
+   }
+
+   /// What `user` is in `server`, joining it first.
+   fn member(&mut self, server: u64, user: u64) -> Option<&mut Member> {
+      let members = &mut self.server(server)?.members;
+      let at = members
+         .iter()
+         .position(|(known, _)| *known == user)
+         .unwrap_or_else(|| {
+            members.push((user, Member::default()));
+            members.len() - 1
+         });
+      members.get_mut(at).map(|(_, member)| member)
+   }
+
+   pub fn join(&mut self, server: u64, user: u64) {
+      self.member(server, user);
+   }
+
+   pub fn nick(&mut self, server: u64, user: u64, nick: &str) {
+      if let Some(member) = self.member(server, user) {
+         member.nick = Some(nick.to_owned());
+      }
+   }
+
+   pub fn time_out(&mut self, server: u64, user: u64, until: &str) {
+      if let Some(member) = self.member(server, user) {
+         member.timed_out = Some(until.to_owned());
+      }
+   }
+
+   fn rows(&self) -> serde_json::Result<Vec<Row>> {
+      let mut rows = vec![Row::new(Table::Meta, "me".to_owned(), &cache::Me {
+         id:           ACCOUNT.to_string(),
+         username:     "me".to_owned(),
+         bot:          false,
+         premium_type: 2,
+      })?];
+      for user in &self.users {
+         rows.push(Row::new(Table::Users, cache::key(*user), &cache::User {
+            id:            user.to_string(),
+            username:      format!("user{user}"),
+            global_name:   None,
+            discriminator: "0".to_owned(),
+            bot:           false,
+            system:        false,
+         })?);
+      }
+      for (id, server) in &self.servers {
+         rows.push(Row::new(Table::Guilds, cache::key(*id), &cache::Guild {
+            properties:   cache::Properties {},
+            member_count: u32::try_from(server.members.len()).unwrap_or(u32::MAX),
+            joined_at_ms: 0,
+         })?);
+         for (user, member) in &server.members {
+            let row = cache::Member {
+               user_id: user.to_string(),
+               nick: member.nick.clone(),
+               communication_disabled_until: member.timed_out.clone(),
+               roles: Vec::new(),
+               deaf: false,
+               mute: false,
+               pending: false,
+               flags: 0,
+            };
+            rows.push(Row::new(Table::Members, cache::key_in(*id, *user), &row)?);
+         }
+      }
+      for (id, _) in &self.channels {
+         let server = self
+            .servers
+            .iter()
+            .find(|(_, server)| server.channels.contains(id))
+            .map(|(server, _)| *server);
+         // A DM's key was not read off a real cache: server 0 is a guess.
+         let key = cache::key_in(server.unwrap_or(0), *id);
+         rows.push(Row::new(Table::Channels, key, &cache::Channel {
+            id:       id.to_string(),
+            guild_id: server.map(|server| server.to_string()),
+            nsfw:     false,
+            kind:     u8::from(server.is_none()),
+            flags:    0,
+            position: 0,
+         })?);
+      }
+      Ok(rows)
+   }
+
+   /// Writes what the account sees into the cache at `database`, for the
+   /// plugins' SQL to read.
+   pub fn save(&self, database: &Path) -> Result<(), StoreError> {
+      let rows = self
+         .rows()
+         .map_err(|err| StoreError::Backend(Box::new(err)))?;
+      cache::write(database, &rows).map_err(|err| StoreError::Backend(Box::new(err)))
    }
 
    /// A channel of `server`, or a DM without one.
@@ -219,7 +425,7 @@ impl Discord {
                .map(|(id, server)| {
                   Guild {
                      id:       id.to_string(),
-                     name:     &server.name,
+                     name:     Cow::Borrowed(&server.name),
                      unread:   self.server_unread(*id),
                      mentions: self.server_mentions(*id),
                   }

@@ -105,6 +105,8 @@ pub struct Message {
    author:     Author,
    content:    String,
    #[serde(skip_serializing_if = "Option::is_none")]
+   guild_id:   Option<String>,
+   #[serde(skip_serializing_if = "Option::is_none")]
    nonce:      Option<String>,
 }
 
@@ -121,6 +123,7 @@ impl Message {
             bot:      false,
          },
          content:    String::new(),
+         guild_id:   None,
          nonce:      None,
       }
    }
@@ -128,6 +131,12 @@ impl Message {
    #[must_use]
    pub fn by(mut self, user: u64) -> Self {
       self.author.id = user.to_string();
+      self
+   }
+
+   #[must_use]
+   pub fn in_server(mut self, server: Server) -> Self {
+      self.guild_id = Some(server.0.to_string());
       self
    }
 
@@ -228,6 +237,12 @@ impl App {
       Server(RECORDER.discord(Discord::add_server))
    }
 
+   /// Someone else on Discord.
+   #[must_use]
+   pub fn user(&self) -> User {
+      User(RECORDER.discord(Discord::add_user))
+   }
+
    /// A new DM.
    #[must_use]
    pub fn dm(&self) -> Channel {
@@ -248,9 +263,17 @@ impl App {
       );
    }
 
-   /// What the plugin draws at `spot` for the thing with `id`, by priority.
+   /// What the plugin draws at `spot` for the thing with `id`, by priority,
+   /// once it has finished what drawing it started.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin is still running ten seconds later.
    #[must_use]
    pub fn decorations(&self, spot: Decoration, id: u64) -> Vec<Rendered> {
+      // The first draw can start work that ends in a redraw.
+      drop(phoenix_runtime::wasm_decorate(spot, id));
+      self.session.wait().expect("the plugin settles");
       phoenix_runtime::wasm_decorate(spot, id)
    }
 
@@ -278,6 +301,15 @@ impl Server {
       Channel(RECORDER.discord(|discord| discord.add_channel(Some(self.0))))
    }
 
+   /// `user` as a member of it, joining them first.
+   pub fn member(self, user: User) -> Member {
+      RECORDER.discord(|discord| discord.join(self.0, user.0));
+      Member {
+         server: self.0,
+         user:   user.0,
+      }
+   }
+
    #[must_use]
    pub fn muted(self) -> Self {
       RECORDER.discord(|discord| discord.mute_server(self.0));
@@ -294,6 +326,35 @@ impl Server {
    #[must_use]
    pub fn mentions(self) -> u32 {
       RECORDER.discord(|discord| discord.server_mentions(self.0))
+   }
+}
+
+/// Someone else on Discord.
+#[derive(Clone, Copy)]
+pub struct User(u64);
+
+impl User {
+   #[must_use]
+   pub const fn id(self) -> u64 {
+      self.0
+   }
+}
+
+/// A user in a server.
+#[derive(Clone, Copy)]
+pub struct Member {
+   server: u64,
+   user:   u64,
+}
+
+impl Member {
+   pub fn nickname(self, nick: &str) {
+      RECORDER.discord(|discord| discord.nick(self.server, self.user, nick));
+   }
+
+   /// Times them out until `until`, like `2099-01-01T00:00:00.000000+00:00`.
+   pub fn time_out_until(self, until: &str) {
+      RECORDER.discord(|discord| discord.time_out(self.server, self.user, until));
    }
 }
 

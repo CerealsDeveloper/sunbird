@@ -28,6 +28,7 @@ use phoenix_sigs::registry::{
 };
 
 use crate::recorder::{
+   ACCOUNT,
    Host,
    RECORDER,
 };
@@ -116,7 +117,7 @@ impl Paths {
 /// process holds one.
 pub struct Session {
    name:    String,
-   home:    PathBuf,
+   files:   PathBuf,
    receive: Receive,
 }
 
@@ -134,7 +135,18 @@ impl Session {
       let names = String::from_utf8_lossy(&read(&paths.events)?).into_owned();
       let (receive, registry) = gateway(&paths.stand_in, &names)?;
       let bytes = read(&paths.plugins.join(format!("{name}.wasm")))?;
-      let home = env::temp_dir().join(format!("sunbird-harness-{}", std::process::id()));
+      let files = env::temp_dir().join(format!("sunbird-harness-{}", std::process::id()));
+      let home = files.join("sunbird");
+      // The runtime looks for the account's cache before it asks the platform.
+      let store = files.join("store").join(ACCOUNT.to_string());
+      let made = |source| {
+         Error::Io {
+            path: store.clone(),
+            source,
+         }
+      };
+      fs::create_dir_all(&store).map_err(made)?;
+      fs::write(store.join("cache.sqlite"), []).map_err(made)?;
 
       RECORDER.run_as(host).map_err(Error::Calls)?;
       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
@@ -144,11 +156,11 @@ impl Session {
          name: name.to_owned(),
          code: Code::Wasm(bytes),
       }];
-      phoenix_runtime::start_hooked(&RECORDER, image, registry, home.clone(), bundled)
+      phoenix_runtime::start_hooked(&RECORDER, image, registry, home, bundled)
          .map_err(start)?;
       let session = Self {
          name: name.to_owned(),
-         home,
+         files,
          receive,
       };
       session.wait()?;
@@ -201,7 +213,7 @@ impl Session {
 
 impl Drop for Session {
    fn drop(&mut self) {
-      let _ = fs::remove_dir_all(&self.home);
+      let _ = fs::remove_dir_all(&self.files);
    }
 }
 
