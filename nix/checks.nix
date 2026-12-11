@@ -142,6 +142,35 @@ let
         arm64_v8a = "arm64-v8a";
         armeabi_v7a = "armeabi-v7a";
       };
+  # One Discord build's events per client, as the plugins' tests take them. `pick` takes each
+  # platform's pin or the build before it.
+  eventsOf =
+    name: pick:
+    pkgs.runCommand "sunbird-events-${name}" { } ''
+      mkdir "$out"
+      ${lib.concatStrings (
+        lib.mapAttrsToList
+          (
+            host: platform:
+            let
+              pin = pick pins.distros.${platform};
+            in
+            lib.optionalString (pin != null) ''
+              cp ${desktopLocators."locators-${platform}"}/${pin.version}.events "$out/${host}.events"
+            ''
+          )
+          {
+            linux = "linux-x86_64";
+            macos = "macos-aarch64";
+            windows = "windows-x86_64";
+          }
+      )}
+    '';
+  pinned = pkgs.runCommand "sunbird-events-pinned" { } ''
+    cp -r ${eventsOf "desktop" (pin: pin)} "$out"
+    chmod +w "$out"
+    cp ${androidLocators.locators-android-arm64_v8a}/*.events "$out/android.events"
+  '';
   pluginChecks =
     lib.mapAttrs' (
       platform: locators:
@@ -158,6 +187,25 @@ androidChecks
 // androidLocators
 // pluginChecks
 // {
+  # Each plugin's own tests, crates/plugin-harness/tests/plugins/<name>.rs, as every client on
+  # its pinned build and on the build before it.
+  plugin-tests = craneNightly.mkCargoDerivation (
+    common
+    // {
+      pnameSuffix = "-plugin-tests";
+      cargoArtifacts = hostDeps;
+      SUNBIRD_STAND_IN = "${harness}/lib/libstand_in.so";
+      SUNBIRD_PLUGINS = "${plugins}/plugins";
+      buildPhaseCargoCommand = ''
+        for events in ${pinned} ${eventsOf "previous" (pin: pin.previous or null)}; do
+          SUNBIRD_EVENTS=$events cargoWithProfile test --locked -p plugin-harness --test plugins
+        done
+      '';
+      doInstallCargoArtifacts = false;
+      installPhaseCommand = ''touch "$out"'';
+    }
+  );
+
   clippy-host = craneNightly.cargoClippy (
     common
     // {

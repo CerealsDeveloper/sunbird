@@ -14,20 +14,15 @@
 //! With a plugin's name as a fifth argument it starts that plugin alone and
 //! prints every platform call it made.
 
-mod calls;
-mod recorder;
-
 use std::{
    collections::BTreeMap,
    env,
-   ffi::{
-      CStr,
-      CString,
-      c_void,
-   },
    fs,
    num::NonZero,
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    process::{
       Command,
       ExitCode,
@@ -41,37 +36,19 @@ use std::{
       },
    },
    thread,
-   time::Duration,
 };
 
 use misstep::{
    OptionExt,
    ResultExt,
    bail,
-   report,
 };
-use phoenix_runtime::{
-   Code,
-   Plugin,
-   PluginState,
-   wasm::session::settle,
-};
-use phoenix_sigs::registry::{
-   GatewayEntry,
-   GatewayRegistry,
-};
-
-use crate::recorder::{
+use phoenix_runtime::PluginState;
+use plugin_harness::{
    Host,
-   RECORDER,
+   Paths,
+   Session,
 };
-
-type Events = unsafe extern "C" fn(*const u8, usize) -> *const usize;
-
-/// The words of one `{name_ptr, name_len, handler}` registry record.
-const RECORD: usize = 3;
-
-const SETTLE: Duration = Duration::from_secs(10);
 
 const USAGE: &str = "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> [plugin]";
 
@@ -82,13 +59,12 @@ fn main() -> misstep::Result<ExitCode> {
       [_, _, plugins, host] => every(&args, Path::new(plugins), host),
       [stand_in, events, plugins, host, name] => {
          let host = host.parse::<Host>().ok().context(USAGE)?;
-         one(
-            Path::new(stand_in),
-            Path::new(events),
-            Path::new(plugins),
-            host,
-            name,
-         )
+         let paths = Paths {
+            stand_in: PathBuf::from(stand_in),
+            events:   PathBuf::from(events),
+            plugins:  PathBuf::from(plugins),
+         };
+         one(&paths, host, name)
       },
       _ => bail!("{USAGE}"),
    }
@@ -150,37 +126,10 @@ fn every(args: &[String], plugins: &Path, host: &str) -> misstep::Result<ExitCod
 
 /// Starts plugin `name` as `host` and prints what it did, ending with how it
 /// ended up.
-fn one(
-   stand_in: &Path,
-   events: &Path,
-   plugins: &Path,
-   host: Host,
-   name: &str,
-) -> misstep::Result<ExitCode> {
-   let names = fs::read_to_string(events).with_context(|| format!("{}", events.display()))?;
-   let registry = gateway(stand_in, &names)?;
-   let component = plugins.join(format!("{name}.wasm"));
-   let bytes = fs::read(&component).with_context(|| format!("{}", component.display()))?;
-   let home = env::temp_dir().join(format!("sunbird-harness-{}", std::process::id()));
-
-   RECORDER.run_as(host).map_err(misstep::Report::msg)?;
-   let image = phoenix_runtime::target().map_err(|err| report!("target: {err}"))?;
-   let registry =
-      phoenix_runtime::hook_walked(&image, registry).map_err(|err| report!("hook: {err}"))?;
-   let bundled = vec![Plugin {
-      name: name.to_owned(),
-      code: Code::Wasm(bytes),
-   }];
-   phoenix_runtime::start_hooked(&RECORDER, image, registry, home.clone(), bundled)
-      .map_err(|err| report!("start: {err}"))?;
-   wait()?;
-   // A plugin that is off by default starts only once the user turns it on.
-   phoenix_runtime::set_enabled(name, true);
-   wait()?;
-
-   let outcome = outcome(name)?;
-   let _ = fs::remove_dir_all(home);
-   for line in RECORDER.trace() {
+fn one(paths: &Paths, host: Host, name: &str) -> misstep::Result<ExitCode> {
+   let session = Session::start(paths, host, name)?;
+   let outcome = outcome(&session)?;
+   for line in session.trace() {
       println!("{line}");
    }
    match outcome {
@@ -195,30 +144,35 @@ fn one(
    }
 }
 
-/// How the started plugin `name` ended up, `on` or `unsupported`, or the rule
-/// it broke. A plugin that is on is also turned off and on again: off, it
-/// must have taken back everything it registered with the platform, and on
-/// again it must make the calls its first start made.
-fn outcome(name: &str) -> misstep::Result<Result<&'static str, String>> {
-   match state(name)? {
+/// How the started plugin ended up, `on` or `unsupported`, or the rule it
+/// broke. A plugin that is on is also turned off and on again: off, it must
+/// have taken back everything it registered with the platform, and on again
+/// it must make the calls its first start made.
+fn outcome(session: &Session) -> misstep::Result<Result<&'static str, String>> {
+   match session.state()? {
       PluginState::On => {},
       PluginState::Unsupported { .. } => return Ok(Ok("unsupported")),
       PluginState::Off => return Ok(Err("it stayed off".to_owned())),
       PluginState::Failed(message) => return Ok(Err(message)),
    }
+   let calls = || {
+      session
+         .trace()
+         .iter()
+         .filter_map(|line| line.split(' ').next().map(str::to_owned))
+         .collect::<Vec<String>>()
+   };
    let first = calls();
 
-   phoenix_runtime::set_enabled(name, false);
-   wait()?;
-   let kept = RECORDER.kept();
+   session.turn(false)?;
+   let kept = session.kept();
    if !kept.is_empty() {
       return Ok(Err(format!("turned off, it still held {kept:?}")));
    }
    let stopped = calls().len();
 
-   phoenix_runtime::set_enabled(name, true);
-   wait()?;
-   if let PluginState::Failed(message) = state(name)? {
+   session.turn(true)?;
+   if let PluginState::Failed(message) = session.state()? {
       return Ok(Err(format!("turned on again: {message}")));
    }
    let again = calls().split_off(stopped);
@@ -228,69 +182,4 @@ fn outcome(name: &str) -> misstep::Result<Result<&'static str, String>> {
       )));
    }
    Ok(Ok("on"))
-}
-
-fn state(name: &str) -> misstep::Result<PluginState> {
-   phoenix_runtime::plugins()
-      .into_iter()
-      .find(|plugin| plugin.name == name)
-      .map(|plugin| plugin.state)
-      .context("the runtime did not list the plugin")
-}
-
-/// The platform calls made so far, by name.
-fn calls() -> Vec<String> {
-   RECORDER
-      .trace()
-      .iter()
-      .filter_map(|line| line.split(' ').next().map(str::to_owned))
-      .collect()
-}
-
-fn wait() -> misstep::Result<()> {
-   if !settle(SETTLE) {
-      bail!("the plugin was still running after {SETTLE:?}");
-   }
-   Ok(())
-}
-
-/// Loads the stand-in with one registry record per line of `names`.
-fn gateway(stand_in: &Path, names: &str) -> misstep::Result<GatewayRegistry> {
-   let path = stand_in
-      .canonicalize()
-      .with_context(|| format!("{}", stand_in.display()))?;
-   let name = CString::new(path.as_os_str().as_encoded_bytes())?;
-   // SAFETY: `name` is a NUL-terminated path, and the library stays loaded.
-   let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
-   if handle.is_null() {
-      // SAFETY: dlerror returns a NUL-terminated message after a failed dlopen.
-      let message = unsafe { CStr::from_ptr(libc::dlerror()) }.to_string_lossy();
-      bail!("dlopen {}: {message}", path.display());
-   }
-   // SAFETY: `handle` is a loaded library and the name is NUL-terminated.
-   let symbol = unsafe { libc::dlsym(handle, c"stand_in_gateway_events".as_ptr()) };
-   if symbol.is_null() {
-      bail!("{} has no stand_in_gateway_events", path.display());
-   }
-   // SAFETY: the stand-in exports the symbol with this signature.
-   let events = unsafe { std::mem::transmute::<*mut c_void, Events>(symbol) };
-   // SAFETY: `names` is live for the call, and the stand-in copies it.
-   let table = unsafe { events(names.as_ptr(), names.len()) };
-   let entries = names
-      .lines()
-      .filter(|name| !name.is_empty())
-      .enumerate()
-      .map(|(at, name)| {
-         // SAFETY: the stand-in returned one leaked record of `RECORD` words
-         // per name.
-         let record = unsafe { table.add(at * RECORD) };
-         GatewayEntry {
-            name:    name.to_owned(),
-            slots:   vec![record as usize],
-            // SAFETY: as above, and the handler is the record's last word.
-            handler: unsafe { *record.add(RECORD - 1) },
-         }
-      })
-      .collect();
-   Ok(GatewayRegistry::from_entries(entries))
 }
