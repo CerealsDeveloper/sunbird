@@ -370,6 +370,19 @@ fn arm64_accesses(ix: &Index<'_>, step: &Step) -> Vec<Access> {
    if word & 0x3F20_0C00 == 0x3C00_0000 {
       return one(base, signed((word >> 12) & 0x1FF, 9), simd, opc & 1 == 0);
    }
+   // Pre- and post-indexed `ldr`/`str` of one register: the access is at the
+   // old base plus `imm9` before (`[xN, #imm]!`) and at the old base after
+   // (`[xN], #imm`), and the caller moves the base.
+   if word & 0x3B20_0400 == 0x3800_0400 {
+      let offset = if word & 1 << 11 != 0 { signed((word >> 12) & 0x1FF, 9) } else { 0 };
+      return if word & 1 << 26 != 0 {
+         one(base, offset, simd, opc & 1 == 0)
+      } else if (scale == 3 && opc >= 2) || (scale == 2 && opc == 3) {
+         Vec::new()
+      } else {
+         one(base, offset, 1 << scale, opc == 0)
+      };
+   }
    // `ldp`/`stp` of `s`, `d` or `q` registers at a signed offset.
    if word & 0x3F80_0000 == 0x2D00_0000 {
       let size = 4usize << scale;

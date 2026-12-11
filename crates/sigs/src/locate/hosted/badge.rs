@@ -12,6 +12,7 @@
 use crate::{
    Found,
    index::{
+      Func,
       Index,
       Op,
       Reg,
@@ -91,10 +92,7 @@ pub fn text_badge(ix: &Index<'_>) -> Found<Option<TextBadge>> {
       // splice into its caller as an outlined stub, so its call is read from
       // the unflattened body as well.
       let raw = page.steps();
-      let raw_end = raw
-         .iter()
-         .position(|step| step.op == Op::Call(into_any))
-         .unwrap_or(raw.len());
+      let raw_end = raw_cut(page, &raw, &steps, end).unwrap_or(0);
       let mut callees = steps[..end]
          .iter()
          .chain(&raw[..raw_end])
@@ -151,6 +149,25 @@ pub fn text_badge(ix: &Index<'_>) -> Found<Option<TextBadge>> {
       corners: layout.corners,
       no_corners: layout.no_corners,
    }))
+}
+
+/// The step of `raw`, a body before flattening, that `flat[end]` came from:
+/// the step itself, or the call or jump into the stub that was spliced in its
+/// place, so nothing past the conversion is read even through a veneer.
+fn raw_cut(page: &Func<'_>, raw: &[Step], flat: &[Step], end: usize) -> Option<usize> {
+   /// As far as `flat_steps` reads into a stub.
+   const STUB: usize = 12 * 4;
+   let inside = |step: &Step| (page.start..page.end).contains(&step.at);
+   let target = flat.get(end)?;
+   if inside(target) {
+      return raw.iter().position(|step| step.at == target.at);
+   }
+   let after = flat[..end].iter().rev().find(|step| inside(step)).map(|step| step.at);
+   raw.iter().position(|step| {
+      after.is_none_or(|after| step.at > after)
+         && matches!(step.op, Op::Call(stub) | Op::Jump(stub)
+            if (stub..stub + STUB).contains(&target.at))
+   })
 }
 
 /// The function storing the type name for the generic component element,

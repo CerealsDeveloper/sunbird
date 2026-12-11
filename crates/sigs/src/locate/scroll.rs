@@ -9,6 +9,11 @@
 
 use std::collections::HashMap;
 
+use phoenix_hook::{
+   arm64::Insn,
+   image::Format,
+};
+
 use super::selectable::{
    accesses,
    allocations,
@@ -107,10 +112,21 @@ fn x86(ix: &Index<'_>) -> Found<()> {
    }
 }
 
-pub fn scroll_handle(ix: &Index<'_>) -> Found<ScrollHandle> {
-   if !matches!(ix.isa, Isa::Aarch64) {
-      x86(ix)?;
+/// Whether this build's scrolling and move listeners are read.
+///
+/// x86-64, and on arm64 only Linux, whose shapes the arm64 paths were taken
+/// from. `sigscan check` asks this, and the runtime installs on the same
+/// targets.
+pub fn supported(ix: &Index<'_>) -> Found<()> {
+   match ix.isa {
+      Isa::Aarch64 if ix.image.format == Format::Elf => Ok(()),
+      Isa::Aarch64 => Err("scrolling reads Linux arm64 builds only".to_owned()),
+      _ => x86(ix),
    }
+}
+
+pub fn scroll_handle(ix: &Index<'_>) -> Found<ScrollHandle> {
+   supported(ix)?;
    let source = ix.source(SOURCE);
    let clamps = source
       .iter()
@@ -186,7 +202,7 @@ fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
       })
       .collect::<Vec<_>>();
    let (handle_at, handle, tracked, borrow) = loads.iter().find_map(|&(at, reg, offset)| {
-      borrows_mut(&steps[at + 1..steps.len().min(at + 1 + reach)], reg)
+      borrows_mut(ix, &steps[at + 1..steps.len().min(at + 1 + reach)], reg)
          .map(|flag| (at, reg, offset, flag))
    })?;
    let scroll_offset = loads
@@ -217,25 +233,22 @@ fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
 /// The borrow flag of `RefCell::borrow_mut` on what `reg` points at: `cmp
 /// qword [reg + flag], 0`, then `-1` stored there. arm64 loads the flag to
 /// test it and stores the `-1` from a register.
-fn borrows_mut(steps: &[Step], reg: Reg) -> Option<isize> {
-   let minus_one = |value: Reg, before: &[Step]| {
-      before.iter().rev().find_map(|prev| {
-         match prev.op {
-            Op::Imm { reg, value: imm } if reg == value => Some(imm == u64::MAX),
-            _ if prev.writes & 1 << value != 0 => Some(false),
-            _ => None,
-         }
-      }) == Some(true)
-   };
-   let arm64 = steps.iter().enumerate().find_map(|(at, step)| {
-      match step.op {
-         Op::Store {
+fn borrows_mut(ix: &Index<'_>, steps: &[Step], reg: Reg) -> Option<isize> {
+   // The walk forgets what a call may clobber, so a `-1` set before one is not
+   // taken for the value stored after it.
+   let mut arm64 = None;
+   flow::walk(ix.isa, steps, |_, step, regs| {
+      if arm64.is_none()
+         && let Op::Store {
             value: Value::Reg(value),
             base,
             offset,
             size: 8,
-         } if base == reg && minus_one(value, &steps[..at]) => Some(offset),
-         _ => None,
+         } = step.op
+         && base == reg
+         && regs[usize::from(value)] == Val::Imm(u64::MAX)
+      {
+         arm64 = Some(offset);
       }
    });
    if arm64.is_some() {
@@ -284,8 +297,13 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
             access.write.then_some((at + access.offset, access.size))
          })
          .collect::<Vec<(isize, usize)>>();
-      // macOS copies 16 bytes as two 8-byte stores in a row.
+      // macOS copies 16 bytes as two 8-byte stores in a row, and arm64 as one
+      // `stp d0, d1`.
       match (half, &here[..]) {
+         (_, &[(low, 8), (high, 8)]) if high == low + 8 => {
+            writes.push((low, 16));
+            half = None;
+         },
          (Some(low), &[(high, 8)]) if high == low + 8 => {
             writes.pop();
             writes.push((low, 16));
@@ -402,13 +420,29 @@ fn setter_layout(ix: &Index<'_>, func: &Func<'_>, borrow: usize) -> Option<(usiz
       size:   8,
       value:  0,
    };
-   // arm64 loads the flag and branches on it.
-   let tested = |step: &Step| {
-      step.op == unborrowed
-         || matches!(step.op, Op::Load { base, offset, size: 8, .. }
-            if base == cell && offset == borrow)
+   let near = &tail[..tail.len().min(BORROW_REACH)];
+   // arm64 loads the flag and branches on it before anything replaces it.
+   let tested = |at: usize, step: &Step| {
+      let Op::Load {
+         reg,
+         base,
+         offset,
+         size: 8,
+      } = step.op
+      else {
+         return step.op == unborrowed;
+      };
+      base == cell
+         && offset == borrow
+         && near[at + 1..].iter().find_map(|next| {
+            match next.native {
+               Native::Arm64(Insn::Cbz { rt, .. }) if rt == reg => Some(true),
+               _ if next.writes & 1 << reg != 0 => Some(false),
+               _ => None,
+            }
+         }) == Some(true)
    };
-   if !tail.iter().take(BORROW_REACH).any(tested) {
+   if !near.iter().enumerate().any(|(at, step)| tested(at, step)) {
       return None;
    }
    let floats = biased_writes(ix, tail, cell)
@@ -457,7 +491,12 @@ fn handle_new(ix: &Index<'_>, offset: usize, point: usize, max_offset: usize) ->
                   }
                } else if word & 0xFFFF_FC00 == 0x3D80_0000 {
                   strong |= ones & 1 << rd != 0;
+               } else if writes_vector(word) {
+                  ones = 0;
                }
+            }
+            if let Op::Call(_) = step.op {
+               ones = 0;
             }
             match step.op {
                Op::Store {
@@ -522,6 +561,14 @@ fn allocation_sizes(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
    sizes
 }
 
+/// Whether an arm64 instruction may write a vector register: a SIMD load (`V`
+/// set, `L` at bit 22) or any SIMD and floating-point data processing.
+const fn writes_vector(word: u32) -> bool {
+   let load_store = word & 0x0A00_0000 == 0x0800_0000;
+   let simd = word & 1 << 26 != 0;
+   (load_store && simd && word & 1 << 22 != 0) || (word >> 25) & 7 == 7
+}
+
 /// The encoding of an arm64 step [`Op`] has no shape for.
 fn arm64_word(ix: &Index<'_>, step: &Step) -> Option<u32> {
    if !matches!(step.native, Native::Arm64(_)) || step.op != Op::Other {
@@ -561,6 +608,7 @@ struct Pushed {
 }
 
 pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
+   supported(ix)?;
    let pushes = if matches!(ix.isa, Isa::Aarch64) {
       arm64_pushes(ix)?
    } else {
@@ -711,13 +759,20 @@ fn arm64_pushes(ix: &Index<'_>) -> Found<Vec<Pushed>> {
             else {
                return;
             };
+            // The vector's address can reach `x0` through a copy, as in
+            // `pushed_wrappers`.
+            let mut held = vec;
             let field = steps[at.saturating_sub(REACH)..at]
                .iter()
                .rev()
                .find_map(|prev| {
                   match prev.op {
-                     Op::Offset { reg, offset, .. } if reg == vec => Some(offset),
-                     _ if prev.writes & 1 << vec != 0 => Some(isize::MIN),
+                     Op::Offset { reg, offset, .. } if reg == held => Some(offset),
+                     Op::Move { dst, src } if dst == held => {
+                        held = src;
+                        None
+                     },
+                     _ if prev.writes & 1 << held != 0 => Some(isize::MIN),
                      _ => None,
                   }
                });
@@ -752,7 +807,8 @@ fn drag_wrapper(ix: &Index<'_>, wrapper: &Func<'_>) -> Option<(usize, usize, usi
    // macOS reads the 16 bytes as two 8-byte loads in a row.
    let mut half = None;
    for ((step, hitboxes), events) in steps.iter().zip(hitboxes).zip(events) {
-      let low = half.take();
+      // An arm64 `ldp d0, d1` reads both halves in one step.
+      let mut low = half.take();
       for access in accesses(ix, step)
          .into_iter()
          .filter(|access| !access.write)
@@ -765,8 +821,14 @@ fn drag_wrapper(ix: &Index<'_>, wrapper: &Func<'_>) -> Option<(usize, usize, usi
             bounds.push(at);
          } else if hitbox && access.size == 8 {
             match low {
-               Some(low) if low + 8 == at => bounds.push(low),
-               _ => half = Some(at),
+               Some(first) if first + 8 == at => {
+                  bounds.push(first);
+                  low = None;
+               },
+               _ => {
+                  half = Some(at);
+                  low = Some(at);
+               },
             }
          } else if events & 1 << access.base != 0 {
             match access.size {

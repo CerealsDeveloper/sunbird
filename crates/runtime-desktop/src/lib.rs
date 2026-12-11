@@ -529,8 +529,13 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       selectable::install(&ix);
       edge_scroll::install(&ix);
    }
-   window_track::install(&ix);
-   scrollbar::install(&ix);
+   // Where `scroll::supported` reads the layouts, asked here by target so a
+   // warm start does not build the index for it.
+   if X86_CODE || cfg!(target_os = "linux") {
+      feature("scrollbar", || scrollbar::install(&ix));
+   }
+   #[cfg(target_os = "linux")]
+   feature("window_track", || window_track::install(&ix));
    let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
    health::record("notices", health::Kind::Feature, modal.clone());
    critical("modal", modal);
