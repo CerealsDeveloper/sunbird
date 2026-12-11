@@ -5,6 +5,7 @@ members  = [
   "crates/loader",
   "crates/patcher",
   "crates/patcher-web",
+  "crates/plugin-harness",
   "crates/plugin-pack",
   "crates/runtime",
   "crates/runtime-desktop",

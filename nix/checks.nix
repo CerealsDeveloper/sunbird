@@ -52,6 +52,28 @@ let
   sigscan = craneNightly.buildPackage (
     sigscanArgs // { cargoArtifacts = craneNightly.buildDepsOnly sigscanArgs; }
   );
+  # The stand-in is built optimized because the runtime reads its handlers' success word out of
+  # their code, which unoptimized code computes instead of storing.
+  harnessArgs = common // {
+    CARGO_PROFILE = "release";
+    cargoExtraArgs = "--locked -p plugin-harness -p stand-in";
+    doCheck = false;
+  };
+  harness = craneNightly.buildPackage (
+    harnessArgs // { cargoArtifacts = craneNightly.buildDepsOnly harnessArgs; }
+  );
+  inherit (import ./packages.nix { inherit pkgs fenix; }) plugins;
+  # Starts every in-tree plugin as `host` on each Discord build a locators check left the events of.
+  pluginsOn =
+    name: host: locators:
+    pkgs.runCommand "sunbird-plugins-${name}" { } ''
+      for events in ${locators}/*.events; do
+        echo "Discord $(basename "$events" .events)"
+        ${lib.getExe' harness "plugin-harness"} ${harness}/lib/libstand_in.so "$events" \
+          ${plugins}/plugins ${host}
+      done
+      touch "$out"
+    '';
   pins = lib.importJSON ../web/discord.json;
   package =
     name: pin:
@@ -85,8 +107,7 @@ let
           ${lib.concatMapStrings (pin: ''
             ln -s ${package platform pin} distro/${pin.sha256}.distro
           '') ([ pin ] ++ lib.optional (pin ? previous) pin.previous)}
-          sh "$src/scripts/check-discord.sh" ${platform} ${lib.getExe' sigscan "sigscan"} distro
-          touch "$out"
+          sh "$src/scripts/check-discord.sh" ${platform} ${lib.getExe' sigscan "sigscan"} distro "$out"
         ''
     )
   ) pins.distros;
@@ -112,7 +133,8 @@ let
               unzip -p "$apk" lib/${dir}/libapp.so > host.so || true
               [ -s host.so ] || unzip -p "$apk" lib/${dir}/liblibdiscord_wasm_host.so > host.so
               ${lib.getExe' sigscan "sigscan"} host.so check
-              touch "$out"
+              mkdir "$out"
+              ${lib.getExe' sigscan "sigscan"} host.so events > "$out/${toString pins.android.versionCode}.events"
             ''
         )
       )
@@ -120,10 +142,21 @@ let
         arm64_v8a = "arm64-v8a";
         armeabi_v7a = "armeabi-v7a";
       };
+  pluginChecks =
+    lib.mapAttrs' (
+      platform: locators:
+      lib.nameValuePair "plugins-${platform}" (
+        pluginsOn platform (lib.head (lib.splitString "-" platform)) locators
+      )
+    ) (lib.mapAttrs' (name: lib.nameValuePair (lib.removePrefix "locators-" name)) desktopLocators)
+    // {
+      plugins-android = pluginsOn "android" "android" androidLocators.locators-android-arm64_v8a;
+    };
 in
 androidChecks
 // desktopLocators
 // androidLocators
+// pluginChecks
 // {
   clippy-host = craneNightly.cargoClippy (
     common

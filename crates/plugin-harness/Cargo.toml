@@ -1,0 +1,18 @@
+[package]
+name = "plugin-harness"
+description = "Runs built plugins against the stand-in and a recording platform, and prints what they did"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+libc            = { workspace = true }
+misstep         = { workspace = true }
+phoenix-hook    = { workspace = true }
+phoenix-runtime = { workspace = true }
+phoenix-sigs    = { workspace = true }
+rquickjs        = { workspace = true }
+syn             = { features = [ "full" ], workspace = true }
+
+[lints]
+workspace = true
