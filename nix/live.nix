@@ -153,9 +153,6 @@ pkgs.testers.runNixOSTest {
         f"${as} sh -c 'discord-with-sunbird discord://-/channels/{server}/{channel} > /dev/null 2>&1 &'"
     )
     machine.sleep(10)
-    # Sunbird reads the cache without its write-ahead log, which holds every table of an account
-    # this new until Discord's first checkpoint.
-    machine.succeed("${as} ${pkgs.sqlite}/bin/sqlite3 /home/alice/discord/store/1/cache.sqlite 'PRAGMA wal_checkpoint'")
     print(machine.succeed(f"{probe} canary ${plugins}/plugins/canary.wasm"))
   '';
 }
