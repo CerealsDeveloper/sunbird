@@ -294,19 +294,19 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
    writes
 }
 
-/// [`biased_writes`] in instruction order, each with the address of the
-/// instruction that made it.
+/// [`biased_writes`] in instruction order, each with the index in `steps` of
+/// the instruction that made it.
 fn located_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize, usize)> {
    let mut bias = HashMap::from([(base, 0_isize)]);
    let mut spills = HashMap::<(Reg, isize), isize>::new();
    let mut writes = Vec::new();
    let mut half = None;
-   for step in steps {
+   for (index, step) in steps.iter().enumerate() {
       let here = accesses(ix, step)
          .into_iter()
          .filter_map(|access| {
             let at = bias.get(&access.base)?;
-            access.write.then_some((at + access.offset, access.size, step.at))
+            access.write.then_some((at + access.offset, access.size, index))
          })
          .collect::<Vec<(isize, usize, usize)>>();
       // macOS copies 16 bytes as two 8-byte stores in a row, and arm64 as one
@@ -398,7 +398,8 @@ fn indexed(ix: &Index<'_>, step: &Step) -> Option<(Reg, isize)> {
 fn setter_layout(ix: &Index<'_>, func: &Func<'_>, borrow: usize) -> Option<(usize, usize)> {
    let this = ix.isa.arg(0)?;
    let borrow = isize::try_from(borrow).ok()?;
-   let steps = func.flat_steps();
+   let (steps, origins) = func.flat_steps_traced();
+   let raw = func.steps();
    let masks = holders(ix.isa, &steps, this);
    let handle = steps.iter().zip(&masks).find_map(|(step, mask)| {
       match step.op {
@@ -473,8 +474,14 @@ fn setter_layout(ix: &Index<'_>, func: &Func<'_>, borrow: usize) -> Option<(usiz
       .into_iter()
       .filter(|&(at, size, _)| size == 4 && at != borrow)
       .collect::<Vec<(isize, usize, usize)>>();
-   // Both floats are written on the unborrowed path alone.
-   if !stores.iter().all(|&(_, _, from)| guarded.contains(&from)) {
+   // Both floats are written on the unborrowed path alone. A store in an
+   // outlined stub counts at the call into it, since the stub's own address
+   // lies outside this function.
+   let source = |from: usize| Some(raw.get(*origins.get(at + 1 + from)?)?.at);
+   if !stores
+      .iter()
+      .all(|&(_, _, from)| source(from).is_some_and(|from| guarded.contains(&from)))
+   {
       return None;
    }
    let mut floats = stores.iter().map(|&(at, _, _)| at).collect::<Vec<isize>>();
