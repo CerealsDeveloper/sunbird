@@ -625,7 +625,9 @@ pub fn install_item(item: &Listed) -> Result<crate::installer::Installed, crate:
 /// Versions are `<UTC date>-<hash>`, which sort by date first as strings.
 #[must_use]
 pub fn outdated(min_sunbird: &str) -> bool {
-   min_sunbird > VERSION
+   // An unversioned build (`0`, as Nix checks build) comes from this tree's
+   // own source, which has whatever a plugin beside it needs.
+   VERSION != "0" && min_sunbird > VERSION
 }
 
 /// Asks the site what this install lacks, and remembers it for [`found`].
