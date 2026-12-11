@@ -587,18 +587,23 @@ fn dialog(settings: &Settings) -> crate::modal::PageModalSpec {
          crate::modal::ModalSection::Footer(vec![
             crate::modal::ModalButton {
                label:    "Reset".to_owned(),
+               icon:     None,
+               size:     None,
                danger:   false,
                primary:  false,
                on_press: Arc::new(move || change(tree, None)),
             },
             crate::modal::ModalButton {
                label:    "Done".to_owned(),
+               icon:     None,
+               size:     None,
                danger:   false,
                primary:  true,
                on_press: Arc::new(move || done(tree)),
             },
          ]),
       ],
+      frames:   Vec::new(),
    }
 }
 
