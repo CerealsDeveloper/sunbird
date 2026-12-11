@@ -46,6 +46,8 @@ struct DoubleClickVoiceChannel;
    description: "Requires double-clicking a voice channel to join it instead of a single click",
    version: "0.1.0",
    author: "BitokuSH",
+   // The first loader with the WIT function this calls.
+   min_sunbird: "2026.12.11.1614",
 )]
 impl Plugin for DoubleClickVoiceChannel {
    async fn init() -> Result<(), String> {
