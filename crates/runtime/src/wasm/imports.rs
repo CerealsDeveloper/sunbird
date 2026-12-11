@@ -65,7 +65,12 @@ use crate::{
       Authorization,
       RequestAction,
    },
-   gateway::Owner,
+   gateway::{
+      Owner,
+      SendAction,
+      SendHandler,
+      WasmSend,
+   },
    permissions::{
       Links,
       Permission,
@@ -81,6 +86,7 @@ use crate::{
       actions,
       bindings::{
          exports::sunbird::plugin::{
+            gateway_send_handler::Verdict as FrameVerdict,
             messages_handler::Verdict as SendVerdict,
             rewrite_handler::Verdict,
             ui_handler::Event as UiEvent,
@@ -89,6 +95,7 @@ use crate::{
             discord,
             discord_write,
             gateway,
+            gateway_send,
             host,
             http,
             log as guest_log,
@@ -1055,6 +1062,82 @@ pub fn on_send(text: String, channel: Option<&str>) -> Option<String> {
       }
    }
    Some(current)
+}
+
+pub struct GatewaySendHook {
+   id: u64,
+}
+
+impl Drop for GatewaySendHook {
+   fn drop(&mut self) {
+      crate::gateway::unregister_send_hook(self.id);
+   }
+}
+
+impl gateway_send::Host for Guest {
+   fn intercept(
+      &mut self,
+      tag: u32,
+      op: u32,
+   ) -> wasmtime::Result<Result<Resource<GatewaySendHook>, gateway_send::SendError>> {
+      let handler = SendHandler::Wasm {
+         session: self.session.clone(),
+         tag,
+      };
+      let Some(id) = crate::gateway::register_send_hook(&self.plugin.name, op, handler) else {
+         return Ok(Err(gateway_send::SendError::Refused));
+      };
+      Ok(Ok(self.table.push(GatewaySendHook { id })?))
+   }
+}
+
+impl gateway_send::HostSendHook for Guest {
+   fn drop(&mut self, hook: Resource<GatewaySendHook>) -> wasmtime::Result<()> {
+      self.table.delete(hook)?;
+      Ok(())
+   }
+}
+
+/// Runs the wasm send hooks `hooks` in turn on `frame`, a gateway frame with
+/// opcode `op` the client is about to send, each on the `d` the ones before it
+/// left. A gone, busy or trapped store keeps the frame.
+#[must_use]
+pub(crate) fn intercept_gateway_send(hooks: &[WasmSend], op: u32, frame: &str) -> SendAction {
+   let Ok(mut fields) = serde_json::from_str::<BTreeMap<String, Box<RawValue>>>(frame) else {
+      return SendAction::Pass;
+   };
+   let mut changed = false;
+   for hook in hooks {
+      let Some(session) = hook.session.upgrade() else {
+         continue;
+      };
+      if !crate::gateway::send_hook_registered(hook.id) {
+         continue;
+      }
+      let d = fields.get("d").map_or("null", |d| d.get()).to_owned();
+      let verdict = session.blocking(async |accessor, exports| {
+         let Some(handler) = exports.gateway_send.as_ref() else {
+            return Ok(FrameVerdict::Keep);
+         };
+         handler.call_on_send(accessor, hook.tag, op, d).await
+      });
+      match verdict {
+         Some(FrameVerdict::Drop) => return SendAction::Drop,
+         Some(FrameVerdict::Replace(d)) => {
+            let Ok(d) = RawValue::from_string(d) else {
+               log::warn!("[{}] a gateway send hook's `d` is not JSON, frame kept", hook.plugin);
+               continue;
+            };
+            changed |= fields.get("d").is_none_or(|current| current.get() != d.get());
+            fields.insert("d".to_owned(), d);
+         },
+         Some(FrameVerdict::Keep) | None => {},
+      }
+   }
+   if !changed {
+      return SendAction::Pass;
+   }
+   serde_json::to_string(&fields).map_or(SendAction::Pass, SendAction::Replace)
 }
 
 /// Paths whose bodies carry passwords, MFA codes and tokens.
