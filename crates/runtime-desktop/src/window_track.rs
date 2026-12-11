@@ -31,11 +31,11 @@ static MOVES: OnceLock<MouseMove> = OnceLock::new();
 static WINDOW_VTBL: RcFnVtbl = RcFnVtbl::zst(on_window_move as *const c_void);
 
 /// Locates the mouse-move layout once. Linux only: the other systems ask the
-/// OS for the window, so nothing here runs on them.
+/// OS for the window, so nothing here runs on them, and the gate is the
+/// attribute rather than a test inside, so a target that never calls this
+/// does not carry it as dead code.
+#[cfg(target_os = "linux")]
 pub fn install(ix: &crate::located::LazyIndex<'_>) {
-   if !cfg!(target_os = "linux") {
-      return;
-   }
    let moves = crate::located::get("scroll::mouse_move", || {
       phoenix_sigs::locate::scroll::mouse_move(ix)
    });
