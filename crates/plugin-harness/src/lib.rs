@@ -43,6 +43,7 @@ pub use discord::{
 };
 pub use probe::{
    Report,
+   buttons,
    canary,
    probe,
    read_all,

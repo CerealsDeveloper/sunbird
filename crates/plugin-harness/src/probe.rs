@@ -7,7 +7,8 @@
 //! own rules at work. Nothing a
 //! client sends is printed or kept, beyond the names of hooks, plugins and
 //! JSON fields. [`canary`] installs the canary plugin, reads what it logged,
-//! and takes it out again.
+//! and takes it out again. [`buttons`] presses every button every plugin
+//! holds, which acts as the account, so it runs only on the harness's own.
 
 use std::{
    io::{
@@ -47,6 +48,8 @@ pub enum Error {
    Status { path: String, status: String },
    #[error("{path}: the debug shell's answer is not the JSON expected")]
    Shape { path: String },
+   #[error("buttons are pressed only on the harness's account, and this one is in server {server}")]
+   Real { server: String },
    #[error("the test server is not set up: {missing}")]
    Fixture { missing: String },
    #[error("{step} did not finish in {} seconds", SCRIPT.as_secs())]
@@ -621,5 +624,62 @@ pub fn canary(shell: &str, token: &str, wasm: &[u8]) -> Result<Report, Error> {
             .to_owned(),
       );
    }
+   Ok(report)
+}
+
+/// A real id holds the millisecond it was made in above its low 22 bits, and
+/// the harness counts its ids up from far below that.
+const MADE: u32 = 22;
+
+/// Presses every button of every plugin that is on, and fails where a plugin
+/// then holds an error or a hook no longer stands.
+///
+/// # Errors
+///
+/// When the debug shell cannot be asked, or the account is not the harness's.
+pub fn buttons(shell: &str, token: &str) -> Result<Report, Error> {
+   let shape = |path: &str| {
+      Error::Shape {
+         path: path.to_owned(),
+      }
+   };
+   let guilds = ask(
+      shell,
+      token,
+      "POST",
+      "/commands",
+      br#"{"type":"list_guilds"}"#,
+   )?;
+   let guilds = discord::guild_ids(&guilds).ok_or_else(|| shape("/commands"))?;
+   if let Some(server) = guilds
+      .into_iter()
+      .find(|id| id.parse::<u64>().map_or(true, |id| id >> MADE != 0))
+   {
+      return Err(Error::Real { server });
+   }
+
+   let plugins = ask(shell, token, "GET", "/plugins", &[])?;
+   let plugins = serde_json::from_str::<Vec<Plugin>>(&plugins).map_err(|_| shape("/plugins"))?;
+   let mut report = Report::default();
+   let mut pressed = 0_usize;
+   for plugin in plugins.iter().filter(|plugin| plugin.enabled) {
+      let path = format!("/plugins/{}/buttons", plugin.name);
+      let slots = ask(shell, token, "GET", &path, &[])?;
+      let slots = serde_json::from_str::<Vec<MountSlot>>(&slots).map_err(|_| shape(&path))?;
+      for slot in slots {
+         let press = serde_json::to_vec(&Press { slot }).map_err(|_| shape(&path))?;
+         if let Err(error) = ask(shell, token, "POST", &path, &press) {
+            report
+               .failures
+               .push(format!("{} did not take a press: {error}", plugin.name));
+         }
+         pressed += 1;
+      }
+   }
+   report.notes.push(format!("{pressed} buttons pressed"));
+   thread::sleep(SETTLE);
+
+   let after = probe(shell, token)?;
+   report.failures.extend(after.failures);
    Ok(report)
 }

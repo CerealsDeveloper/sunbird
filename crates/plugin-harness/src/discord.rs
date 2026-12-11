@@ -111,6 +111,7 @@ struct Said {
    channel: u64,
    author:  u64,
    content: String,
+   edited:  bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1013,6 +1014,20 @@ struct Shown<'discord> {
    flags:            u32,
 }
 
+#[derive(Serialize)]
+struct Created<'discord> {
+   #[serde(flatten)]
+   shown:    Shown<'discord>,
+   guild_id: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Deleted {
+   id:         String,
+   channel_id: String,
+   guild_id:   Option<String>,
+}
+
 impl Discord {
    /// `author` says `content` in `channel`.
    pub fn say(&mut self, channel: u64, author: u64, content: &str) -> u64 {
@@ -1022,8 +1037,69 @@ impl Discord {
          channel,
          author,
          content: content.to_owned(),
+         edited: false,
       });
       id
+   }
+
+   /// The newest message now says `content`. Its id, when there is one.
+   pub fn edit(&mut self, content: &str) -> Option<u64> {
+      let said = self.said.last_mut()?;
+      content.clone_into(&mut said.content);
+      said.edited = true;
+      Some(said.id)
+   }
+
+   /// Takes the newest message away, and gives the `MESSAGE_DELETE` the
+   /// gateway sends for it.
+   pub fn unsay(&mut self) -> Option<String> {
+      let said = self.said.pop()?;
+      serde_json::to_string(&Deleted {
+         id:         said.id.to_string(),
+         channel_id: said.channel.to_string(),
+         guild_id:   self.guild_of(said.channel),
+      })
+      .ok()
+   }
+
+   fn guild_of(&self, channel: u64) -> Option<String> {
+      self
+         .servers
+         .iter()
+         .find(|(_, server)| server.channels.contains(&channel))
+         .map(|(id, _)| id.to_string())
+   }
+
+   fn shown<'discord>(&'discord self, said: &'discord Said) -> Shown<'discord> {
+      Shown {
+         id:               said.id.to_string(),
+         channel_id:       said.channel.to_string(),
+         author:           self.person(said.author),
+         content:          &said.content,
+         timestamp:        STAMP,
+         edited_timestamp: said.edited.then_some(STAMP),
+         tts:              false,
+         mention_everyone: false,
+         mentions:         [],
+         mention_roles:    [],
+         attachments:      [],
+         embeds:           [],
+         pinned:           false,
+         r#type:           0,
+         flags:            0,
+      }
+   }
+
+   /// The `MESSAGE_CREATE` or `MESSAGE_UPDATE` the gateway sends for message
+   /// `id`, which carry the same fields.
+   #[must_use]
+   pub fn created(&self, id: u64) -> Option<String> {
+      let said = self.said.iter().find(|said| said.id == id)?;
+      serde_json::to_string(&Created {
+         shown:    self.shown(said),
+         guild_id: self.guild_of(said.channel),
+      })
+      .ok()
    }
 
    fn person(&self, user: u64) -> Person<'_> {
@@ -1063,25 +1139,7 @@ impl Discord {
          .iter()
          .rev()
          .filter(|said| said.channel == channel)
-         .map(|said| {
-            Shown {
-               id:               said.id.to_string(),
-               channel_id:       channel.to_string(),
-               author:           self.person(said.author),
-               content:          &said.content,
-               timestamp:        STAMP,
-               edited_timestamp: None,
-               tts:              false,
-               mention_everyone: false,
-               mentions:         [],
-               mention_roles:    [],
-               attachments:      [],
-               embeds:           [],
-               pinned:           false,
-               r#type:           0,
-               flags:            0,
-            }
-         })
+         .map(|said| self.shown(said))
          .collect::<Vec<Shown<'_>>>();
       serde_json::to_vec(&shown).unwrap_or_default()
    }

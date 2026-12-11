@@ -76,7 +76,7 @@ use plugin_harness::{
 
 const USAGE: &str = "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> \
                      [plugin]\n       plugin-harness contract <command>\n       plugin-harness probe \
-                     <host:port> [read-state | read-all <read-all.wasm> | canary <canary.wasm>]\n       \
+                     <host:port> [read-state | read-all <read-all.wasm> | canary <canary.wasm> | buttons]\n       \
                      plugin-harness serve <host:port>\n       plugin-harness sign-in <data folder>";
 
 fn main() -> misstep::Result<ExitCode> {
@@ -87,6 +87,9 @@ fn main() -> misstep::Result<ExitCode> {
       [probe, shell] if probe == "probe" => live(shell, &Probe::Shapes),
       [probe, shell, rules] if probe == "probe" && rules == "read-state" => {
          live(shell, &Probe::ReadState)
+      },
+      [probe, shell, buttons] if probe == "probe" && buttons == "buttons" => {
+         live(shell, &Probe::Buttons)
       },
       [probe, shell, plugin, wasm] if probe == "probe" && plugin == "read-all" => {
          live(shell, &Probe::ReadAll(fs::read(wasm).with_context(|| wasm.clone())?))
@@ -144,6 +147,8 @@ enum Probe {
    ReadAll(Vec<u8>),
    /// With the built canary plugin.
    Canary(Vec<u8>),
+   /// Only on the harness's account, since the presses act as it.
+   Buttons,
 }
 
 /// Probes the client whose debug shell is at `shell`.
@@ -156,6 +161,7 @@ fn live(shell: &str, probe: &Probe) -> misstep::Result<ExitCode> {
       Probe::ReadState => plugin_harness::read_state(shell, token, bot()?.trim())?,
       Probe::ReadAll(wasm) => plugin_harness::read_all(shell, token, bot()?.trim(), wasm)?,
       Probe::Canary(wasm) => plugin_harness::canary(shell, token, wasm)?,
+      Probe::Buttons => plugin_harness::buttons(shell, token)?,
    };
    for note in &report.notes {
       println!("note  {note}");

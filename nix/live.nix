@@ -154,5 +154,19 @@ pkgs.testers.runNixOSTest {
     )
     machine.sleep(10)
     print(machine.succeed(f"{probe} canary ${plugins}/plugins/canary.wasm"))
+    print(machine.succeed(f"{probe} buttons"))
+
+    def pushed(change, name, content=""):
+        machine.succeed(f"curl -fsS -X POST --data-binary @- http://127.0.0.1:8080/harness/{change} <<'SAID'\n{content}\nSAID")
+        seen = f"curl -fsS -H 'X-Sunbird-Token: {token}' 'http://127.0.0.1:4242/events?match={name}'"
+        machine.wait_until_succeeds(f"{seen} | grep -q {name}", timeout=20)
+
+    # What plugins that rewrite, colour or hide messages have to take without an error.
+    for content in ["", "pushed by the harness", "x" * 4000, "**bold** ||spoiler|| `code` <@1> @everyone <#1> <:name:1>", "https://example.com/a.gif\nhttps://example.com/b.png", "\u202e\U0001f600 \u0627\u0644\u0639\u0631\u0628\u064a\u0629"]:
+        pushed("say", "MESSAGE_CREATE", content)
+    pushed("edit", "MESSAGE_UPDATE", "edited by the harness")
+    pushed("delete", "MESSAGE_DELETE")
+    machine.sleep(3)
+    print(machine.succeed(probe))
   '';
 }
