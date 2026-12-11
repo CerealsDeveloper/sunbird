@@ -2,8 +2,9 @@
 //! landed, that its plugins started, and that the client's answers still fit
 //! what the harness's Discord plays.
 //!
-//! [`probe`] only reads. [`read_state`] posts one message in a test server
-//! and marks that server read, to see Discord's own rules at work. Nothing a
+//! [`probe`] only reads. [`read_state`] has a bot post one message in a test
+//! server, marks that server read and deletes the message, to see Discord's
+//! own rules at work. Nothing a
 //! client sends is printed or kept, beyond the names of hooks, plugins and
 //! JSON fields. [`canary`] installs the canary plugin, reads what it logged,
 //! and takes it out again.
@@ -15,11 +16,18 @@ use std::{
       Write as _,
    },
    net::TcpStream,
+   process::{
+      Command,
+      Stdio,
+   },
    thread,
    time::Duration,
 };
 
-use serde::Deserialize;
+use serde::{
+   Deserialize,
+   Serialize,
+};
 
 use crate::discord::{
    self,
@@ -206,10 +214,11 @@ pub fn probe(shell: &str, token: &str) -> Result<Report, Error> {
    Ok(report)
 }
 
-/// The server, channel and webhook [`read_state`] needs on the account.
+/// The server and channel [`read_state`] needs on the account.
 const SERVER: &str = "sunbird gif test";
 const CHANNEL: &str = "probe-muted";
-const WEBHOOK: &str = "sunbird-probe";
+
+const API: &str = "https://discord.com/api/v10";
 
 const SCRIPT: Duration = Duration::from_secs(20);
 /// How long the client gets to take in a message or an ack.
@@ -219,6 +228,68 @@ const SETTLE: Duration = Duration::from_secs(4);
 struct Fixture {
    server:  String,
    channel: String,
+   me:      String,
+}
+
+#[derive(Serialize)]
+struct Mentions<'a> {
+   users: [&'a str; 1],
+}
+
+#[derive(Serialize)]
+struct Ping<'a> {
+   content:          String,
+   allowed_mentions: Mentions<'a>,
+}
+
+#[derive(Deserialize)]
+struct Posted {
+   id: String,
+}
+
+/// One request to Discord as the bot `token` signs in, and the status and
+/// body of its answer. curl reads the token on stdin, so no argument list
+/// shows it.
+fn bot(
+   token: &str,
+   method: &str,
+   path: &str,
+   body: Option<&str>,
+) -> Result<(String, String), Error> {
+   let failed = |source| {
+      Error::Io {
+         path: "curl".to_owned(),
+         source,
+      }
+   };
+   let mut curl = Command::new("curl");
+   curl.args([
+      "--silent",
+      "--show-error",
+      "--max-time",
+      "20",
+      "--config",
+      "-",
+   ]);
+   curl.args(["--request", method, "--write-out", "\n%{http_code}"]);
+   if let Some(body) = body {
+      curl.args(["--header", "content-type: application/json", "--data", body]);
+   }
+
+   let mut curl = curl
+      .arg(format!("{API}{path}"))
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .spawn()
+      .map_err(failed)?;
+   if let Some(mut config) = curl.stdin.take() {
+      writeln!(config, "header = \"Authorization: Bot {token}\"").map_err(failed)?;
+   }
+   let answer = curl.wait_with_output().map_err(failed)?;
+
+   let answer = String::from_utf8_lossy(&answer.stdout);
+   let (body, status) = answer.rsplit_once('\n').unwrap_or(("", &answer));
+   Ok((status.to_owned(), body.to_owned()))
 }
 
 /// Runs `body`, the body of an async function, in the client's console and
@@ -250,13 +321,14 @@ fn script(shell: &str, token: &str, step: &'static str, body: &str) -> Result<St
 /// A ping in a muted channel stays out of `list_unread_channels`, counts on
 /// the server's badge, and goes when the server is acked. The account needs
 /// a server named `sunbird gif test` with a channel `probe-muted` that it has
-/// muted and that holds a webhook `sunbird-probe`, which posts the ping. The
-/// webhook's token stays inside the client.
+/// muted, and the bot `bot_token` signs in must be in that server, since it
+/// posts the ping and deletes it again.
 ///
 /// # Errors
 ///
-/// When the debug shell cannot be asked or the test server is not set up.
-pub fn read_state(shell: &str, token: &str) -> Result<Report, Error> {
+/// When the debug shell or curl cannot be asked, or the test server is not
+/// set up.
+pub fn read_state(shell: &str, token: &str, bot_token: &str) -> Result<Report, Error> {
    let found = script(
       shell,
       token,
@@ -268,12 +340,8 @@ pub fn read_state(shell: &str, token: &str) -> Result<Report, Error> {
             const channels = await phoenix.discord.command("list_channels", {{guild_id: guild.id}});
             const channel = channels.find(channel => channel.name === "{CHANNEL}");
             if (!channel) return "no channel {CHANNEL}";
-            const hooks = await phoenix.discord.get(`/channels/${{channel.id}}/webhooks`);
-            const hook = hooks.ok && hooks.json().find(hook => hook.name === "{WEBHOOK}");
-            if (!hook) return "no webhook {WEBHOOK}";
             const me = (await phoenix.discord.get("/users/@me")).json().id;
-            globalThis.__probe = {{me, hook: hook.id, token: hook.token}};
-            return JSON.stringify({{server: guild.id, channel: channel.id}});"#
+            return JSON.stringify({{server: guild.id, channel: channel.id, me}});"#
       ),
    )?;
    let fixture =
@@ -300,27 +368,41 @@ pub fn read_state(shell: &str, token: &str) -> Result<Report, Error> {
    // A run that died half way leaves its ping behind.
    ack()?;
    let before = seen()?;
-   let posted = script(
-      shell,
-      token,
-      "posting the ping",
-      r#"const probe = globalThis.__probe;
-         const posted = await phoenix.fetch(
-            `https://discord.com/api/v10/webhooks/${probe.hook}/${probe.token}`,
-            {method: "POST", headers: {"content-type": "application/json"},
-             body: JSON.stringify({content: `<@${probe.me}> probe`,
-                                   allowed_mentions: {users: [probe.me]}})});
-         return posted.status;"#,
-   )?;
+   let ping = serde_json::to_string(&Ping {
+      content:          format!("<@{}> probe", fixture.me),
+      allowed_mentions: Mentions {
+         users: [&fixture.me],
+      },
+   })
+   .map_err(|_| {
+      Error::Shape {
+         path: "/users/@me".to_owned(),
+      }
+   })?;
+   let messages = format!("/channels/{}/messages", fixture.channel);
+   let (posted, message) = bot(bot_token, "POST", &messages, Some(&ping))?;
    let pinged = seen()?;
    ack()?;
    let acked = seen()?;
 
    let mut report = Report::default();
-   if posted != "204" {
+   if let Ok(message) = serde_json::from_str::<Posted>(&message) {
+      let (deleted, _) = bot(
+         bot_token,
+         "DELETE",
+         &format!("{messages}/{}", message.id),
+         None,
+      )?;
+      if deleted != "204" {
+         report
+            .failures
+            .push(format!("the bot left its ping in the channel: {deleted}"));
+      }
+   }
+   if posted != "200" {
       report
          .failures
-         .push(format!("the webhook did not post the ping: {posted}"));
+         .push(format!("the bot did not post the ping: {posted}"));
       return Ok(report);
    }
    let Some(played) = discord::muted_ping() else {

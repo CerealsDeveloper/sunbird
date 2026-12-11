@@ -24,7 +24,8 @@
 //! that is on started, and the client's answers fit those contracts. It only
 //! reads, and exits 1 when one of them does not hold. With `read-state` after
 //! the address it instead pings the account in a muted channel of its test
-//! server and checks that the client shows what the harness's Discord plays.
+//! server, as the bot whose token is in `SUNBIRD_PROBE_BOT`, and checks that
+//! the client shows what the harness's Discord plays.
 //! With `canary <canary.wasm>` it installs the built `plugins/canary` for a
 //! moment and fails on a place the client refused it or when Discord drew
 //! none of its decorations, which needs a channel with messages on screen.
@@ -134,7 +135,10 @@ fn live(shell: &str, probe: &Probe) -> misstep::Result<ExitCode> {
    let token = token.trim();
    let report = match probe {
       Probe::Shapes => plugin_harness::probe(shell, token)?,
-      Probe::ReadState => plugin_harness::read_state(shell, token)?,
+      Probe::ReadState => {
+         let bot = env::var("SUNBIRD_PROBE_BOT").context("SUNBIRD_PROBE_BOT is not set")?;
+         plugin_harness::read_state(shell, token, bot.trim())?
+      },
       Probe::Canary(wasm) => plugin_harness::canary(shell, token, wasm)?,
    };
    for note in &report.notes {
