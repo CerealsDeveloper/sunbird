@@ -2155,7 +2155,7 @@ mod tests {
          named("where", Value::Channel(7)),
       ]);
       // Unmapped, or more options than a command takes.
-      for vec in [[3, 16, 3], [99, 16, 99]] {
+      for vec in [[3_usize, 16, 3], [99, 16, 99]] {
          assert_eq!(arguments(vec.as_ptr() as usize), []);
       }
    }
