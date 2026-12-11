@@ -13,11 +13,11 @@ A client modification and plugin platform for Discord Phoenix.
 
 </div>
 
-Sunbird is a client modification for Discord Phoenix, Discord's native Rust client. If you know Vencord or BetterDiscord, it is the same idea for Phoenix: plugins, quality-of-life changes, custom UI, and themes, managed from settings inside the client. Underneath is a sandboxed TypeScript runtime with its own typed plugin API.
+Sunbird is a client modification for Discord Phoenix, Discord's native Rust client. If you know Vencord or BetterDiscord, it is the same idea for Phoenix: plugins, quality-of-life changes, custom UI, and themes, managed from settings inside the client. Bundled plugins are Rust compiled to WebAssembly, and you can also install JavaScript plugins, both sandboxed behind a typed plugin API.
 
 Sunbird runs on Android, iOS, Windows, Linux, and macOS. No root or Xposed is needed, and on desktop the mod never patches Discord's files, so a Discord update does not undo it.
 
-Phoenix is still an unreleased alpha, so today's installers also deal with its access gate and fast-changing builds. That is pre-release plumbing around the mod, not the point of Sunbird. Alpha bugs and missing Phoenix features are not Sunbird bugs, and they are not worth reporting to Discord.
+Phoenix is in early access, so today's installers also deal with its access gate and fast-changing builds. That is pre-release plumbing around the mod, not the point of Sunbird. Early access bugs and missing Phoenix features are not Sunbird bugs, and they are not worth reporting to Discord.
 
 ## Install
 
@@ -53,7 +53,7 @@ On mobile, remove the Sunbird app as you would any other app.
 
 ## Plugins
 
-Plugins are how Sunbird changes Discord. Each one is a small TypeScript bundle that Sunbird runs in QuickJS with a typed `phoenix` object. A plugin can watch or change events as Discord handles them, add UI inside Discord, keep its own settings and data, and, only with permission, talk to Discord or the web.
+Plugins are how Sunbird changes Discord. Bundled plugins are Rust compiled to WebAssembly against `sunbird-sdk`, and custom plugins can also be JavaScript bundles that Sunbird runs in QuickJS with a typed `phoenix` object. A plugin can watch or change events as Discord handles them, add UI inside Discord, keep its own settings and data, and, only with permission, talk to Discord or the web.
 
 Manage plugins in Settings → Sunbird. You can turn a plugin on or off, open its page to change settings and see what it can reach, edit its code, apply updates, or uninstall it. The catalog installs bundled plugins from [assets.sunbird.tools](https://assets.sunbird.tools/). You can also install a plugin from a local `.js` file or an HTTPS link to one, including a GitHub file or a gist. TypeScript sources need to be bundled to JavaScript first.
 
