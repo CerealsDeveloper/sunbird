@@ -5,18 +5,30 @@
 //! [`plugin_harness::Paths::from_env`] reads them, which
 //! `scripts/test-plugins.nu` sets up.
 
+mod always_super;
 mod anonymise_file_names;
 mod block_keywords;
+mod blur_nsfw;
 mod call_timer;
 mod clear_urls;
+mod collapse_channels;
+mod desktop_themes;
+mod disable_call_idle;
 mod emoji_spam;
 mod fix_embeds;
+mod font_changer;
 mod game_activity_toggle;
 mod gif_names;
 mod gif_shuffle;
 mod message_latency;
+mod more_quick_reactions;
+mod new_guild_settings;
+mod no_ads;
+mod no_animations;
 mod no_blocked_messages;
+mod no_pending_count;
 mod no_reply_mention;
+mod notification_volume;
 mod no_telemetry;
 mod quick_delete;
 mod read_all;
@@ -27,8 +39,11 @@ mod show_timeout_duration;
 mod silent_message_toggle;
 mod silent_typing;
 mod spoiler_mode;
+mod spotify_tweaks;
 mod taptap;
 mod text_replace;
 mod translate;
+mod typing_indicator;
 mod unsuppress_embeds;
 mod view_raw;
+mod voice_indicator;

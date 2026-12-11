@@ -4,7 +4,11 @@ use std::{
    env,
    process::Command,
    thread,
-   time::Duration,
+   time::{
+      Duration,
+      SystemTime,
+      UNIX_EPOCH,
+   },
 };
 
 use phoenix_runtime::{
@@ -12,6 +16,7 @@ use phoenix_runtime::{
    CommandOutcome,
    Decoration,
    Gesture,
+   Look,
    MenuTarget,
    MountSlot,
    PageEvent,
@@ -20,6 +25,7 @@ use phoenix_runtime::{
    PageSpec,
    PluginState,
    Rendered,
+   Tweak,
    arguments::Input,
    discord::{
       self,
@@ -83,6 +89,12 @@ pub enum Api {
       emoji:   String,
       burst:   bool,
    },
+   /// The account's notification settings for a server.
+   GuildSettings {
+      server:            u64,
+      muted:             bool,
+      suppress_everyone: bool,
+   },
    /// The runtime's own read of the account's favorite GIFs.
    FavoriteGifs,
    /// A message's flags edited to hide its embeds, or to show them again.
@@ -103,6 +115,11 @@ impl Api {
       #[derive(Deserialize)]
       struct Flags {
          flags: u64,
+      }
+      #[derive(Deserialize)]
+      struct Notifications {
+         muted:             bool,
+         suppress_everyone: bool,
       }
       #[derive(Deserialize)]
       struct Sent {
@@ -162,6 +179,16 @@ impl Api {
             content: sent.content,
          });
       }
+      if let (Method::Patch, ["users", "@me", "guilds", server, "settings"]) = (method, &parts[..])
+         && let Ok(server) = server.parse()
+         && let Ok(set) = serde_json::from_slice::<Notifications>(body)
+      {
+         return Some(Self::GuildSettings {
+            server,
+            muted: set.muted,
+            suppress_everyone: set.suppress_everyone,
+         });
+      }
       if (method, &parts[..]) == (Method::Get, &["users", "@me", "settings-proto", "2"]) {
          return Some(Self::FavoriteGifs);
       }
@@ -189,6 +216,34 @@ fn unescaped(text: &str) -> Option<String> {
    String::from_utf8(bytes).ok()
 }
 
+/// `time` as Discord writes one, `2026-01-02T03:04:05.000000+00:00`.
+fn timestamp(time: SystemTime) -> String {
+   let seconds = time
+      .duration_since(UNIX_EPOCH)
+      .map_or(0, |since| since.as_secs());
+   // Days to a civil date, after Howard Hinnant's `civil_from_days`.
+   let days = seconds / 86_400 + 719_468;
+   let (era, day_of_era) = (days / 146_097, days % 146_097);
+   let year_of_era =
+      (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+   let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+   let shifted = (5 * day_of_year + 2) / 153;
+   let day = day_of_year - (153 * shifted + 2) / 5 + 1;
+   let month = if shifted < 10 {
+      shifted + 3
+   } else {
+      shifted - 9
+   };
+   let year = year_of_era + era * 400 + u64::from(month <= 2);
+   let clock = seconds % 86_400;
+   format!(
+      "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.000000+00:00",
+      clock / 3600,
+      clock % 3600 / 60,
+      clock % 60
+   )
+}
+
 /// This device's voice session.
 const SESSION: &str = "session";
 
@@ -200,6 +255,14 @@ pub enum Change {
    SignedIn,
    /// `user` joins voice channel `channel`, or leaves voice with `None`.
    Voice { user: u64, channel: Option<u64> },
+   /// `user` is in voice channel `channel` with their microphone muted.
+   VoiceMuted { user: u64, channel: u64 },
+   /// The account joined server `server`, `ago` before now.
+   Joined { server: u64, ago: Duration },
+   /// Channel `channel` appears, marked age-restricted.
+   AgeRestricted { channel: u64 },
+   /// `user` starts typing in `channel`.
+   Typing { user: u64, channel: u64 },
    /// The account blocks `user`.
    Blocked { user: u64 },
    /// The account ignores `user`.
@@ -208,58 +271,110 @@ pub enum Change {
    Forgiven { user: u64 },
 }
 
+#[derive(Serialize)]
+struct VoiceState {
+   #[serde(rename = "user_id")]
+   user:    String,
+   #[serde(rename = "channel_id")]
+   channel: Option<String>,
+   #[serde(rename = "session_id")]
+   session: &'static str,
+   #[serde(rename = "self_mute")]
+   muted:   bool,
+}
+
+#[derive(Serialize)]
+struct JoinedGuild {
+   id:        String,
+   joined_at: String,
+   owner_id:  String,
+}
+
+#[derive(Serialize)]
+struct NewChannel {
+   id:   String,
+   nsfw: bool,
+}
+
+#[derive(Serialize)]
+struct TypingStart {
+   #[serde(rename = "user_id")]
+   user:    String,
+   #[serde(rename = "channel_id")]
+   channel: String,
+}
+
+#[derive(Serialize)]
+struct Ready {
+   user:       ReadyUser,
+   session_id: &'static str,
+}
+
+#[derive(Serialize)]
+struct ReadyUser {
+   id: String,
+}
+
+#[derive(Serialize)]
+struct RelationshipChange {
+   id:           String,
+   r#type:       u8,
+   user_ignored: bool,
+}
+
 impl Change {
    /// The gateway frame that carries it.
    fn frame(self) -> String {
-      #[derive(Serialize)]
-      struct Voice {
-         #[serde(rename = "user_id")]
-         user:    String,
-         #[serde(rename = "channel_id")]
-         channel: Option<String>,
-         #[serde(rename = "session_id")]
-         session: &'static str,
-      }
-      #[derive(Serialize)]
-      struct Ready {
-         user:       Me,
-         session_id: &'static str,
-      }
-      #[derive(Serialize)]
-      struct Me {
-         id: String,
-      }
-      #[derive(Serialize)]
-      struct Relationship {
-         id:           String,
-         r#type:       u8,
-         user_ignored: bool,
-      }
-
       let relationship = |user: u64, kind, user_ignored| {
-         serde_json::to_string(&Relationship {
+         serde_json::to_string(&RelationshipChange {
             id: user.to_string(),
             r#type: kind,
             user_ignored,
          })
       };
+      let voice = |user: u64, channel: Option<u64>, muted| {
+         serde_json::to_string(&VoiceState {
+            user: user.to_string(),
+            channel: channel.map(|channel| channel.to_string()),
+            session: SESSION,
+            muted,
+         })
+      };
       let (event, data) = match self {
          Self::SignedIn => {
             let ready = Ready {
-               user:       Me {
+               user:       ReadyUser {
                   id: ACCOUNT.to_string(),
                },
                session_id: SESSION,
             };
             ("READY", serde_json::to_string(&ready))
          },
-         Self::Voice { user, channel } => {
-            let voice = Voice {
-               user:    user.to_string(),
-               channel: channel.map(|channel| channel.to_string()),
-               session: SESSION,
+         Self::Voice { user, channel } => ("VOICE_STATE_UPDATE", voice(user, channel, false)),
+         Self::VoiceMuted { user, channel } => {
+            ("VOICE_STATE_UPDATE", voice(user, Some(channel), true))
+         },
+         Self::Joined { server, ago } => {
+            let guild = JoinedGuild {
+               id:        server.to_string(),
+               joined_at: timestamp(SystemTime::now() - ago),
+               owner_id:  (ACCOUNT + 1).to_string(),
             };
-            ("VOICE_STATE_UPDATE", serde_json::to_string(&voice))
+            ("GUILD_CREATE", serde_json::to_string(&guild))
+         },
+         Self::AgeRestricted { channel } => {
+            let channel = NewChannel {
+               id:   channel.to_string(),
+               nsfw: true,
+            };
+            ("CHANNEL_CREATE", serde_json::to_string(&channel))
+         },
+         Self::Typing { user, channel } => {
+            let typing = TypingStart {
+               user:    user.to_string(),
+               channel: channel.to_string(),
+            };
+            ("TYPING_START", serde_json::to_string(&typing))
          },
          Self::Blocked { user } => ("RELATIONSHIP_ADD", relationship(user, 2, false)),
          Self::Ignored { user } => ("RELATIONSHIP_ADD", relationship(user, 0, true)),
@@ -371,10 +486,32 @@ impl Draft {
 /// A message as Discord took it from the gateway, after the plugin saw it.
 #[derive(Deserialize)]
 pub struct Received {
-   content: String,
+   content:     String,
+   #[serde(default)]
+   attachments: Vec<ReceivedFile>,
 }
 
+#[derive(Deserialize)]
+struct ReceivedFile {
+   filename: String,
+   #[serde(default)]
+   flags:    u64,
+}
+
+const IS_SPOILER: u64 = 1 << 3;
+
 impl Received {
+   /// The names of its files that are hidden behind a spoiler.
+   #[must_use]
+   pub fn spoilered(&self) -> Vec<&str> {
+      self
+         .attachments
+         .iter()
+         .filter(|file| file.flags & IS_SPOILER != 0)
+         .map(|file| file.filename.as_str())
+         .collect()
+   }
+
    #[must_use]
    pub fn content(&self) -> &str {
       &self.content
@@ -429,9 +566,10 @@ struct Embed {
 
 #[derive(Serialize)]
 struct File {
-   id:       String,
-   filename: String,
-   url:      String,
+   id:           String,
+   filename:     String,
+   url:          String,
+   content_type: &'static str,
 }
 
 #[derive(Serialize)]
@@ -511,10 +649,18 @@ impl Message {
          "https://cdn.discordapp.com/attachments/{}/{id}/{filename}",
          self.id
       );
+      let content_type = match filename.rsplit('.').next() {
+         Some("png") => "image/png",
+         Some("jpg" | "jpeg") => "image/jpeg",
+         Some("gif") => "image/gif",
+         Some("mp4") => "video/mp4",
+         _ => "application/octet-stream",
+      };
       self.files.push(File {
          id: id.to_string(),
          filename: filename.to_owned(),
          url,
+         content_type,
       });
       self
    }
@@ -767,6 +913,28 @@ impl App {
          .unwrap_or_else(|| panic!("the plugin has no /{name}"));
       self.settle();
       outcome
+   }
+
+   /// The tweaks to Discord the plugin holds on, by name. The runtime takes
+   /// a settings page's tweaks in no set order.
+   #[must_use]
+   pub fn tweaks(&self) -> Vec<Tweak> {
+      let mut tweaks = RECORDER.tweaks();
+      tweaks.sort_by_key(|tweak| format!("{tweak:?}"));
+      tweaks
+   }
+
+   /// The parts of Discord the plugin keeps hidden, by the client's name
+   /// for each, oldest first.
+   #[must_use]
+   pub fn hidden(&self) -> Vec<String> {
+      RECORDER.hidden()
+   }
+
+   /// The themes and fonts the plugin has on, oldest first.
+   #[must_use]
+   pub fn looks(&self) -> Vec<Look> {
+      RECORDER.looks()
    }
 
    /// The page the plugin has open.
@@ -1135,7 +1303,7 @@ pub struct Setting<'app> {
 impl Setting<'_> {
    fn choose(&self, value: Chosen) {
       phoenix_runtime::set_setting(self.app.session.name(), self.key, value);
-      self.app.session.wait().expect("the plugin settles");
+      self.app.settle();
    }
 
    /// Types `value` into it.
@@ -1154,6 +1322,15 @@ impl Setting<'_> {
    /// When the plugin is still running ten seconds later.
    pub fn pick(&self, value: &str) {
       self.choose(Chosen::Text(value.to_owned()));
+   }
+
+   /// Sets its number to `value`.
+   ///
+   /// # Panics
+   ///
+   /// When the plugin is still running ten seconds later.
+   pub fn number(&self, value: f64) {
+      self.choose(Chosen::Number(value));
    }
 
    /// Flips its switch.

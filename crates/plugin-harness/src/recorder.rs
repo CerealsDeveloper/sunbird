@@ -99,6 +99,12 @@ struct State {
    /// The links the plugins opened in the browser.
    opened:   Vec<String>,
    copied:   Vec<String>,
+   /// The themes and fonts the plugins have on.
+   looks:    Vec<(u64, Look)>,
+   /// The tweaks the plugins hold.
+   tweaks:   Vec<(u64, Tweak)>,
+   /// The parts of Discord the plugins keep hidden, by the host's id.
+   hidden:   Vec<(u64, String)>,
    /// What sites other than Discord answer, by the start of the URL.
    web:      Vec<(String, u16, Vec<u8>)>,
    /// The panel drawn above the account's own, when one is.
@@ -168,6 +174,9 @@ impl Display for Host {
    }
 }
 
+/// The font families installed where the plugins run.
+pub const FONTS: [&str; 3] = ["Inter", "Inter Display", "JetBrains Mono"];
+
 pub struct Recorder(Mutex<Option<State>>);
 
 pub static RECORDER: Recorder = Recorder(Mutex::new(None));
@@ -194,6 +203,9 @@ impl Recorder {
             toasts:   Vec::new(),
             opened:   Vec::new(),
             copied:   Vec::new(),
+            looks:    Vec::new(),
+            tweaks:   Vec::new(),
+            hidden:   Vec::new(),
             web:      Vec::new(),
             panel:    None,
             page:     None,
@@ -268,6 +280,18 @@ impl Recorder {
 
    pub fn web(&self, url: &str, status: u16, body: Vec<u8>) {
       self.with(|state| state.web.push((url.to_owned(), status, body)));
+   }
+
+   pub fn tweaks(&self) -> Vec<Tweak> {
+      self.with(|state| state.tweaks.iter().map(|(_, tweak)| *tweak).collect())
+   }
+
+   pub fn hidden(&self) -> Vec<String> {
+      self.with(|state| state.hidden.iter().map(|(_, id)| id.clone()).collect())
+   }
+
+   pub fn looks(&self) -> Vec<Look> {
+      self.with(|state| state.looks.iter().map(|(_, look)| look.clone()).collect())
    }
 
    pub fn opened(&self) -> Vec<String> {
@@ -557,6 +581,12 @@ impl Platform for Recorder {
    fn let_go(&self, holding: Holding) {
       record(format!("let_go {holding:?}"));
       self.free(&format!("{holding:?}"));
+      self.with(|state| {
+         match holding {
+            Holding::Tweak(held) => state.tweaks.retain(|(id, _)| *id != held),
+            Holding::Hidden(held) => state.hidden.retain(|(id, _)| *id != held),
+         }
+      });
    }
 
    fn pickers(&self, picker: Picker, on: bool) {
@@ -567,6 +597,7 @@ impl Platform for Recorder {
    fn drop_look(&self, id: u64) {
       record(format!("drop_look {id:?}"));
       self.free(&format!("look {id}"));
+      self.with(|state| state.looks.retain(|(known, _)| *known != id));
    }
 
    fn action_removed(&self, action: &WasmAction) {
@@ -697,6 +728,7 @@ impl Platform for Recorder {
          return Err(LookError::NotOnThisPlatform);
       }
       self.keep(format!("look {id}"));
+      self.with(|state| state.looks.push((id, look.clone())));
       Ok(())
    }
 
@@ -711,7 +743,7 @@ impl Platform for Recorder {
       if !self.asked("font_families", "font_families".to_owned()) {
          return Err(LookError::NotOnThisPlatform);
       }
-      Ok(Vec::new())
+      Ok(FONTS.map(str::to_owned).into())
    }
 
    fn import_font(&self, plugin: &str) -> Result<bool, LookError> {
@@ -798,7 +830,12 @@ impl Platform for Recorder {
       if !self.asked("take", format!("take {plugin:?} {tweak:?}")) {
          return Err(UiRefusal::NotOnThisPlatform);
       }
-      let holding = Holding::Tweak(self.with(State::next));
+      let held = self.with(|state| {
+         let held = state.next();
+         state.tweaks.push((held, tweak));
+         held
+      });
+      let holding = Holding::Tweak(held);
       self.keep(format!("{holding:?}"));
       Ok(holding)
    }
@@ -807,7 +844,12 @@ impl Platform for Recorder {
       if !self.asked("hide", format!("hide {plugin:?} {id:?}")) {
          return Err(UiRefusal::NotOnThisPlatform);
       }
-      let holding = Holding::Hidden(self.with(State::next));
+      let held = self.with(|state| {
+         let held = state.next();
+         state.hidden.push((held, id.to_owned()));
+         held
+      });
+      let holding = Holding::Hidden(held);
       self.keep(format!("{holding:?}"));
       Ok(holding)
    }
