@@ -122,6 +122,10 @@ pkgs.testers.runNixOSTest {
     machine.succeed("${as} plugin-harness sign-in /home/alice/discord")
     machine.succeed("${as} mkdir -p /home/alice/discord/sunbird/plugins")
     machine.succeed("${as} sh -c 'cp ${plugins}/plugins/*.wasm /home/alice/discord/sunbird/plugins/'")
+    # The probe installs the canary itself, and a first start would open Sunbird's welcome dialog
+    # over everything.
+    machine.succeed("${as} rm -f /home/alice/discord/sunbird/plugins/canary.wasm")
+    machine.succeed("${as} sh -c 'echo onboarded=true > /home/alice/discord/sunbird/launcher.conf'")
 
     machine.succeed("${as} sh -c 'sway > /home/alice/sway.log 2>&1 &'")
     machine.wait_for_file("/run/user/1000/wayland-1")
@@ -135,6 +139,23 @@ pkgs.testers.runNixOSTest {
     started = [plugin["name"] for plugin in listed if plugin["enabled"] and not plugin["error"]]
     print(f"{len(started)} of {len(listed)} plugins started")
     assert len(started) > 40, "the built plugins did not load"
-    print(machine.succeed(f"SUNBIRD_DEBUG_TOKEN={token} plugin-harness probe 127.0.0.1:4242"))
+    probe = f"SUNBIRD_DEBUG_TOKEN={token} plugin-harness probe 127.0.0.1:4242"
+    print(machine.succeed(probe))
+
+    def command(request):
+        asked = f"curl -fsS -H 'X-Sunbird-Token: {token}' -d '{json.dumps(request)}' http://127.0.0.1:4242/commands"
+        return json.loads(machine.succeed(asked))["ok"]
+
+    server = command({"type": "list_guilds"})[0]["id"]
+    channel = command({"type": "list_channels", "guild_id": server})[0]["id"]
+    # A second start hands its link to the running client, which opens the channel.
+    machine.succeed(
+        f"${as} sh -c 'discord-with-sunbird discord://-/channels/{server}/{channel} > /dev/null 2>&1 &'"
+    )
+    machine.sleep(10)
+    # Sunbird reads the cache without its write-ahead log, which holds every table of an account
+    # this new until Discord's first checkpoint.
+    machine.succeed("${as} ${pkgs.sqlite}/bin/sqlite3 /home/alice/discord/store/1/cache.sqlite 'PRAGMA wal_checkpoint'")
+    print(machine.succeed(f"{probe} canary ${plugins}/plugins/canary.wasm"))
   '';
 }
