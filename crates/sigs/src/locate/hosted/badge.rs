@@ -87,10 +87,21 @@ pub fn text_badge(ix: &Index<'_>) -> Found<Option<TextBadge>> {
          continue;
       };
       let mut found = Vec::new();
+      // Linux arm64 `new` is a frameless leaf short enough for `flat_steps` to
+      // splice into its caller as an outlined stub, so its call is read from
+      // the unflattened body as well.
+      let raw = page.steps();
+      let raw_end = raw
+         .iter()
+         .position(|step| step.op == Op::Call(into_any))
+         .unwrap_or(raw.len());
       let mut callees = steps[..end]
          .iter()
+         .chain(&raw[..raw_end])
          .filter_map(|step| if let Op::Call(callee) = step.op { Some(callee) } else { None })
          .collect::<Vec<_>>();
+      callees.sort_unstable();
+      callees.dedup();
       for _ in 0..DEPTH {
          let mut next = Vec::new();
          for callee in callees {

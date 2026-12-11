@@ -4,7 +4,8 @@
 //! The handle's layout comes from `Interactivity::clamp_scroll_position` and
 //! `ScrollHandle::set_offset` in `elements/div.rs`. The listeners come from
 //! `on_drag_move`'s wrapper, the one listener GPUI pushes that copies its
-//! hitbox's bounds. x86-64 only, like [`super::selectable`].
+//! hitbox's bounds. Read on x86-64 and Linux arm64, which tests its borrows
+//! with a load and a branch and moves several fields in SIMD registers.
 
 use std::collections::HashMap;
 
@@ -19,6 +20,7 @@ use crate::{
       Func,
       Index,
       Isa,
+      Native,
       Op,
       Reg,
       Step,
@@ -41,6 +43,9 @@ const LISTENERS: std::ops::Range<isize> = 0x40..0x4000;
 
 /// A `RefCell` borrow taken this many steps after the load of its `Rc`.
 const BORROW_REACH: usize = 8;
+/// The same on arm64, which loads the flag, branches on it, and stores `-1`
+/// from a register it set.
+const ARM64_BORROW_REACH: usize = 12;
 
 /// `gpui::ScrollHandle`, an `Rc<RefCell<ScrollHandleState>>`, and where a
 /// `Div` keeps one. Offsets into the handle count from its `Rc` allocation.
@@ -103,7 +108,9 @@ fn x86(ix: &Index<'_>) -> Found<()> {
 }
 
 pub fn scroll_handle(ix: &Index<'_>) -> Found<ScrollHandle> {
-   x86(ix)?;
+   if !matches!(ix.isa, Isa::Aarch64) {
+      x86(ix)?;
+   }
    let source = ix.source(SOURCE);
    let clamps = source
       .iter()
@@ -126,7 +133,7 @@ pub fn scroll_handle(ix: &Index<'_>) -> Found<ScrollHandle> {
          setters.len()
       ));
    };
-   let new = handle_new(ix, offset)?;
+   let new = handle_new(ix, offset, point, clamp.max_offset)?;
    Ok(ScrollHandle {
       new,
       set_offset,
@@ -155,7 +162,12 @@ struct Clamp {
 /// bytes) into the handle.
 fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
    let this = ix.isa.arg(0)?;
-   let steps = func.steps();
+   let steps = func.flat_steps();
+   let reach = if matches!(ix.isa, Isa::Aarch64) {
+      ARM64_BORROW_REACH
+   } else {
+      BORROW_REACH
+   };
    let masks = holders(ix.isa, &steps, this);
    let loads = steps
       .iter()
@@ -174,7 +186,7 @@ fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
       })
       .collect::<Vec<_>>();
    let (handle_at, handle, tracked, borrow) = loads.iter().find_map(|&(at, reg, offset)| {
-      borrows_mut(&steps[at + 1..steps.len().min(at + 1 + BORROW_REACH)], reg)
+      borrows_mut(&steps[at + 1..steps.len().min(at + 1 + reach)], reg)
          .map(|flag| (at, reg, offset, flag))
    })?;
    let scroll_offset = loads
@@ -203,8 +215,32 @@ fn clamp_layout(ix: &Index<'_>, func: &Func<'_>) -> Option<Clamp> {
 }
 
 /// The borrow flag of `RefCell::borrow_mut` on what `reg` points at: `cmp
-/// qword [reg + flag], 0`, then `-1` stored there.
+/// qword [reg + flag], 0`, then `-1` stored there. arm64 loads the flag to
+/// test it and stores the `-1` from a register.
 fn borrows_mut(steps: &[Step], reg: Reg) -> Option<isize> {
+   let minus_one = |value: Reg, before: &[Step]| {
+      before.iter().rev().find_map(|prev| {
+         match prev.op {
+            Op::Imm { reg, value: imm } if reg == value => Some(imm == u64::MAX),
+            _ if prev.writes & 1 << value != 0 => Some(false),
+            _ => None,
+         }
+      }) == Some(true)
+   };
+   let arm64 = steps.iter().enumerate().find_map(|(at, step)| {
+      match step.op {
+         Op::Store {
+            value: Value::Reg(value),
+            base,
+            offset,
+            size: 8,
+         } if base == reg && minus_one(value, &steps[..at]) => Some(offset),
+         _ => None,
+      }
+   });
+   if arm64.is_some() {
+      return arm64;
+   }
    steps.iter().enumerate().find_map(|(at, step)| {
       let Op::CmpMem {
          base,
@@ -301,10 +337,30 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
          },
          _ => {},
       }
+      // arm64 pre- and post-index loads move their base.
+      if let Some((reg, by)) = step.writeback.or_else(|| indexed(ix, step))
+         && let Some(at) = bias.get_mut(&reg)
+      {
+         *at += by;
+      }
    }
    writes.sort_unstable();
    writes.dedup();
    writes
+}
+
+/// The base and step of an arm64 pre- or post-indexed `ldr` or `str` of one
+/// register (`ldr x9, [x20, #16]!`), which [`Op`] leaves as `Other` without a
+/// writeback.
+fn indexed(ix: &Index<'_>, step: &Step) -> Option<(Reg, isize)> {
+   let word = arm64_word(ix, step)?;
+   if word & 0x3B20_0400 != 0x3800_0400 {
+      return None;
+   }
+   let base = Reg::try_from((word >> 5) & 0x1F).ok()?;
+   // `imm9`, sign-extended from bit 20.
+   let imm = (((word >> 12) & 0x1FF) << 23).cast_signed() >> 23;
+   Some((base, isize::try_from(imm).ok()?))
 }
 
 /// `ScrollHandle::set_offset(&self, point)`: loads the handle's `Rc`, then
@@ -314,7 +370,7 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
 fn setter_layout(ix: &Index<'_>, func: &Func<'_>, borrow: usize) -> Option<(usize, usize)> {
    let this = ix.isa.arg(0)?;
    let borrow = isize::try_from(borrow).ok()?;
-   let steps = func.steps();
+   let steps = func.flat_steps();
    let masks = holders(ix.isa, &steps, this);
    let handle = steps.iter().zip(&masks).find_map(|(step, mask)| {
       match step.op {
@@ -346,11 +402,13 @@ fn setter_layout(ix: &Index<'_>, func: &Func<'_>, borrow: usize) -> Option<(usiz
       size:   8,
       value:  0,
    };
-   if !tail
-      .iter()
-      .take(BORROW_REACH)
-      .any(|step| step.op == unborrowed)
-   {
+   // arm64 loads the flag and branches on it.
+   let tested = |step: &Step| {
+      step.op == unborrowed
+         || matches!(step.op, Op::Load { base, offset, size: 8, .. }
+            if base == cell && offset == borrow)
+   };
+   if !tail.iter().take(BORROW_REACH).any(tested) {
       return None;
    }
    let floats = biased_writes(ix, tail, cell)
@@ -367,7 +425,7 @@ fn setter_layout(ix: &Index<'_>, func: &Func<'_>, borrow: usize) -> Option<(usiz
 /// `ScrollHandle::new`: a short function of no arguments that opens with an
 /// allocation of alignment 8, makes three, stores one into another at the
 /// `offset` field, and writes a strong count of 1.
-fn handle_new(ix: &Index<'_>, offset: usize) -> Found<usize> {
+fn handle_new(ix: &Index<'_>, offset: usize, point: usize, max_offset: usize) -> Found<usize> {
    const HEAD: usize = 12;
    let offset = isize::try_from(offset).map_err(|err| err.to_string())?;
    let align = arg(ix, 1)?;
@@ -383,17 +441,93 @@ fn handle_new(ix: &Index<'_>, offset: usize) -> Found<usize> {
          if reads_args(ix, &steps) {
             return false;
          }
-         let stores = |want: fn(&Op, isize) -> bool| steps.iter().any(|step| want(&step.op, offset));
-         stores(|op, field| {
-            matches!(op, Op::Store { value: Value::Reg(_), offset, size: 8, .. } if *offset == field)
-         }) && stores(|op, _| {
-            matches!(op, Op::Store { value: Value::Imm(1), offset: 0, size: 8, .. })
-         })
+         let (mut field, mut strong) = (false, false);
+         // Vector registers holding a 1 in each lane.
+         let mut ones = 0u32;
+         flow::walk(ix.isa, &steps, |_, step, regs| {
+            let one = |value: Value| flow::imm_of(value, regs) == Some(1);
+            if let Some(word) = arm64_word(ix, step) {
+               let (rd, rn) = (word & 0x1F, (word >> 5) & 0x1F);
+               // `dup vD.2d, xN`, then `str qD, [xM]`: the strong and weak
+               // counts set together.
+               if word & 0xFFFF_FC00 == 0x4E08_0C00 {
+                  ones &= !(1 << rd);
+                  if Reg::try_from(rn).is_ok_and(|rn| one(Value::Reg(rn))) {
+                     ones |= 1 << rd;
+                  }
+               } else if word & 0xFFFF_FC00 == 0x3D80_0000 {
+                  strong |= ones & 1 << rd != 0;
+               }
+            }
+            match step.op {
+               Op::Store {
+                  value: Value::Reg(_),
+                  offset: at,
+                  size: 8,
+                  ..
+               } if at == offset => field = true,
+               Op::Store {
+                  value,
+                  offset: 0,
+                  size: 8,
+                  ..
+               } if one(value) => strong = true,
+               // arm64 sets the strong and weak counts as one pair.
+               Op::StorePair {
+                  values: [first, _],
+                  offset: at,
+                  size: 8,
+                  ..
+               } => {
+                  field |= at == offset || at + 8 == offset;
+                  strong |= at == 0 && one(Value::Reg(first));
+               },
+               _ => {},
+            }
+         });
+         field && strong
       })
       .iter()
       .map(|func| func.start)
       .collect::<Vec<usize>>();
+   if found.len() > 1 {
+      // Linux arm64 sets an `Rc`'s counts the same way in every constructor:
+      // keep the one allocating the `offset` cell and a handle big enough for
+      // the fields `clamp_scroll_position` writes.
+      let fits = |&&start: &&usize| {
+         let sizes = ix.func(start).map_or_else(|_| Vec::new(), |func| allocation_sizes(ix, &func));
+         sizes.contains(&(point + 8)) && sizes.iter().any(|&size| size >= max_offset + 8)
+      };
+      let fitting = found.iter().filter(fits).copied().collect::<Vec<usize>>();
+      return crate::one("ScrollHandle::new", &fitting);
+   }
    crate::one("ScrollHandle::new", &found)
+}
+
+/// The immediate sizes `func` allocates with alignment 8.
+fn allocation_sizes(ix: &Index<'_>, func: &Func<'_>) -> Vec<usize> {
+   let (Some(size), Some(align)) = (ix.isa.arg(0), ix.isa.arg(1)) else {
+      return Vec::new();
+   };
+   let mut sizes = Vec::new();
+   flow::walk(ix.isa, &func.steps(), |_, step, regs| {
+      if let Op::Call(_) = step.op
+         && let Val::Imm(bytes) = regs[usize::from(size)]
+         && regs[usize::from(align)] == Val::Imm(8)
+         && let Ok(bytes) = usize::try_from(bytes)
+      {
+         sizes.push(bytes);
+      }
+   });
+   sizes
+}
+
+/// The encoding of an arm64 step [`Op`] has no shape for.
+fn arm64_word(ix: &Index<'_>, step: &Step) -> Option<u32> {
+   if !matches!(step.native, Native::Arm64(_)) || step.op != Op::Other {
+      return None;
+   }
+   Some(u32::from_le_bytes(ix.image.read(step.at, 4)?.try_into().ok()?))
 }
 
 /// Whether `steps` read an argument register before their first call.
@@ -427,53 +561,11 @@ struct Pushed {
 }
 
 pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
-   // `add`, `lea`, `push 1; pop` and the jump on ELF builds, after macOS's
-   // `push rbp; mov rbp, rsp`.
-   const HEAD: usize = 8;
-   const CALL_SLOT: usize = 5;
-   x86(ix)?;
-   let (vec, vtable) = (arg(ix, 0)?, arg(ix, 2)?);
-   let width = ix.image.pointer_width;
-   let opens = |step: &Step| {
-      matches!(step.op, Op::Offset { reg, base, offset }
-         if reg == vec && base == vec && LISTENERS.contains(&offset))
+   let pushes = if matches!(ix.isa, Isa::Aarch64) {
+      arm64_pushes(ix)?
+   } else {
+      x86_pushes(ix)?
    };
-   let pushes = ix
-      .heads(HEAD, |head| {
-         head[x86_frame(ix, head)..].iter().take(2).any(opens)
-      })
-      .into_iter()
-      .filter_map(|func| {
-         let head = func.head(HEAD);
-         let listeners = head.iter().find_map(|step| {
-            match step.op {
-               Op::Offset { reg, base, offset } if reg == vec && base == vec => Some(offset),
-               _ => None,
-            }
-         })?;
-         let table = head.iter().find_map(|step| {
-            match step.op {
-               Op::Addr { reg, target } if reg == vtable => Some(target),
-               _ => None,
-            }
-         })?;
-         let push = head.iter().find_map(|step| {
-            match step.op {
-               Op::Jump(target) | Op::Call(target) => Some(target),
-               _ => None,
-            }
-         })?;
-         let wrapper = ix
-            .image
-            .read_usize(table + CALL_SLOT * width)
-            .filter(|&wrapper| ix.image.is_code(wrapper))?;
-         Some(Pushed {
-            push,
-            listeners,
-            wrapper,
-         })
-      })
-      .collect::<Vec<Pushed>>();
    let mut drags = pushes
       .iter()
       .filter_map(|found| {
@@ -528,6 +620,120 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
    })
 }
 
+/// The listener pushes x86 builds keep in functions of their own, the vector
+/// opened in the first two steps after the frame.
+fn x86_pushes(ix: &Index<'_>) -> Found<Vec<Pushed>> {
+   // `add`, `lea`, `push 1; pop` and the jump on ELF builds, after macOS's
+   // `push rbp; mov rbp, rsp`.
+   const HEAD: usize = 8;
+   const CALL_SLOT: usize = 5;
+   x86(ix)?;
+   let (vec, vtable) = (arg(ix, 0)?, arg(ix, 2)?);
+   let width = ix.image.pointer_width;
+   let opens = |step: &Step| {
+      matches!(step.op, Op::Offset { reg, base, offset }
+         if reg == vec && base == vec && LISTENERS.contains(&offset))
+   };
+   let pushes = ix
+      .heads(HEAD, |head| {
+         head[x86_frame(ix, head)..].iter().take(2).any(opens)
+      })
+      .into_iter()
+      .filter_map(|func| {
+         let head = func.head(HEAD);
+         let listeners = head.iter().find_map(|step| {
+            match step.op {
+               Op::Offset { reg, base, offset } if reg == vec && base == vec => Some(offset),
+               _ => None,
+            }
+         })?;
+         let table = head.iter().find_map(|step| {
+            match step.op {
+               Op::Addr { reg, target } if reg == vtable => Some(target),
+               _ => None,
+            }
+         })?;
+         let push = head.iter().find_map(|step| {
+            match step.op {
+               Op::Jump(target) | Op::Call(target) => Some(target),
+               _ => None,
+            }
+         })?;
+         let wrapper = ix
+            .image
+            .read_usize(table + CALL_SLOT * width)
+            .filter(|&wrapper| ix.image.is_code(wrapper))?;
+         Some(Pushed {
+            push,
+            listeners,
+            wrapper,
+         })
+      })
+      .collect::<Vec<Pushed>>();
+   Ok(pushes)
+}
+
+/// The listener pushes on Linux arm64, which inlines each into the function
+/// building the listener: `x0 = this + listeners`, `x2 = vtable`, then a call
+/// or tail jump to that `Vec`'s `push`. A `push` is found by its body, a short
+/// function storing the element's two words at the slot and the length plus
+/// one after the pointer, since every listener type has a copy of its own.
+fn arm64_pushes(ix: &Index<'_>) -> Found<Vec<Pushed>> {
+   /// Longer than a `push` with its outlined frame.
+   const PUSH: usize = 0x80;
+   const HEAD: usize = PUSH / 4;
+   const CALL_SLOT: usize = 5;
+   /// How far before the call the vector's address is set.
+   const REACH: usize = 16;
+   let (vec, vtable) = (arg(ix, 0)?, arg(ix, 2)?);
+   let width = ix.image.pointer_width;
+   let candidates = ix.heads(HEAD, |head| {
+      let has = |want: fn(&Op) -> bool| head.iter().any(|step| want(&step.op));
+      has(|op| matches!(op, Op::StorePair { size: 8, offset: 0, .. }))
+         && has(|op| matches!(op, Op::Store { size: 8, offset: 16, .. }))
+         && has(|op| matches!(op, Op::Load { size: 8, offset: 8, .. }))
+   });
+   let mut pushes = Vec::new();
+   for push in candidates.iter().filter(|func| func.size() <= PUSH) {
+      for parent in push.flat_callers().iter() {
+         let steps = parent.flat_steps();
+         flow::walk(ix.isa, &steps, |at, step, regs| {
+            if !matches!(step.op, Op::Call(callee) | Op::Jump(callee) if callee == push.start) {
+               return;
+            }
+            let Val::Addr(table) = regs[usize::from(vtable)] else {
+               return;
+            };
+            let Some(wrapper) = ix
+               .image
+               .read_usize(table + CALL_SLOT * width)
+               .filter(|&wrapper| ix.image.is_code(wrapper))
+            else {
+               return;
+            };
+            let field = steps[at.saturating_sub(REACH)..at]
+               .iter()
+               .rev()
+               .find_map(|prev| {
+                  match prev.op {
+                     Op::Offset { reg, offset, .. } if reg == vec => Some(offset),
+                     _ if prev.writes & 1 << vec != 0 => Some(isize::MIN),
+                     _ => None,
+                  }
+               });
+            if let Some(listeners) = field.filter(|field| LISTENERS.contains(field)) {
+               pushes.push(Pushed {
+                  push: push.start,
+                  listeners,
+                  wrapper,
+               });
+            }
+         });
+      }
+   }
+   Ok(pushes)
+}
+
 /// `on_drag_move`'s wrapper builds a `DragMoveEvent` from a copy of the event
 /// and `hitbox.bounds`: `(hitbox_bounds, position, pressed_button)`.
 ///
@@ -536,7 +742,8 @@ pub fn mouse_move(ix: &Index<'_>) -> Found<MouseMove> {
 fn drag_wrapper(ix: &Index<'_>, wrapper: &Func<'_>) -> Option<(usize, usize, usize)> {
    const GETTER: usize = 0x20;
    let (event, hitbox, first) = (ix.isa.arg(1)?, ix.isa.arg(3)?, ix.isa.arg(0)?);
-   let steps = wrapper.steps();
+   // arm64 moves the arguments and reads the fields in outlined stubs.
+   let steps = wrapper.flat_steps();
    let hitboxes = holders(ix.isa, &steps, hitbox);
    let events = holders(ix.isa, &steps, event);
    let mut bounds = Vec::new();
