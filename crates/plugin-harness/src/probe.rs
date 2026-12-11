@@ -67,6 +67,9 @@ struct Plugin {
    error:   Option<String>,
 }
 
+/// The most fields of a reply the harness does not play that a report names.
+const CROWD: usize = 12;
+
 /// A command waits up to 30 seconds for the account to sign in.
 const WAIT: Duration = Duration::from_secs(40);
 
@@ -161,11 +164,28 @@ pub fn probe(shell: &str, token: &str) -> Result<Report, Error> {
          Some(unread),
       ),
       (Reply::GuildMuteSettings, "guild_mute_settings", muted),
+      (
+         Reply::GetSettings,
+         "get_settings",
+         Some(command(r#"{"type":"get_settings"}"#)?),
+      ),
+      (
+         Reply::ListRelationships,
+         "list_relationships",
+         Some(command(
+            r#"{"type":"list_relationships","filter":"online"}"#,
+         )?),
+      ),
    ];
 
    for (reply, name, answer) in answers {
       let Some(answer) = answer else { continue };
       match reply.check(&answer) {
+         Ok(extra) if extra.len() > CROWD => {
+            report
+               .notes
+               .push(format!("{name} also sends {} other fields", extra.len()));
+         },
          Ok(extra) => {
             for field in extra {
                report.notes.push(format!("{name} also sends {field}"));

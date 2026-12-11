@@ -1337,6 +1337,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 name = "plugin-harness"
 version = "0.8.1"
 dependencies = [
+ "base64",
  "flub",
  "libc",
  "misstep",

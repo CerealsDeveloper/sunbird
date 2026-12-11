@@ -20,6 +20,10 @@ use std::{
    str::FromStr,
 };
 
+use base64::{
+   Engine,
+   engine::general_purpose::STANDARD,
+};
 use phoenix_runtime::store::StoreError;
 use serde::{
    Deserialize,
@@ -61,9 +65,17 @@ const FIRST: u64 = 1_000_000;
 
 #[derive(Default)]
 pub struct Discord {
-   servers:  Vec<(u64, Server)>,
-   channels: Vec<(u64, Channel)>,
-   users:    Vec<u64>,
+   servers:   Vec<(u64, Server)>,
+   channels:  Vec<(u64, Channel)>,
+   users:     Vec<u64>,
+   /// The channel on screen.
+   open:      Option<u64>,
+   /// The URLs of the account's favorite GIFs, in the picker's order.
+   favorites: Vec<String>,
+   /// The friends who are online.
+   online:    Vec<u64>,
+   /// Others do not see what the account plays.
+   hidden:    bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,6 +105,32 @@ struct MuteSettings {
    state: MuteState,
 }
 
+/// The settings `get_settings` answers with that this Discord plays.
+#[derive(Serialize, Deserialize)]
+struct Settings {
+   show_current_game: bool,
+}
+
+/// A friend as `list_relationships` lists one.
+#[derive(Serialize, Deserialize)]
+struct Relationship {
+   user_id: String,
+   name:    String,
+   status:  String,
+}
+
+#[derive(Deserialize)]
+enum SettingKey {
+   #[serde(rename = "status.show_current_game")]
+   ShowCurrentGame,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RelationshipFilter {
+   Online,
+}
+
 /// The requests this Discord plays, as libdiscord spells them.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -101,6 +139,9 @@ enum Command {
    ListUnreadChannels,
    GuildMuteSettings { guild_id: String },
    AckGuilds { guild_ids: Vec<String> },
+   GetSettings,
+   SetSetting { key: SettingKey, value: bool },
+   ListRelationships { filter: RelationshipFilter },
 }
 
 /// A command whose reply this Discord plays.
@@ -109,6 +150,8 @@ pub enum Reply {
    ListGuilds,
    ListUnreadChannels,
    GuildMuteSettings,
+   GetSettings,
+   ListRelationships,
 }
 
 impl FromStr for Reply {
@@ -119,6 +162,8 @@ impl FromStr for Reply {
          "list_guilds" => Ok(Self::ListGuilds),
          "list_unread_channels" => Ok(Self::ListUnreadChannels),
          "guild_mute_settings" => Ok(Self::GuildMuteSettings),
+         "get_settings" => Ok(Self::GetSettings),
+         "list_relationships" => Ok(Self::ListRelationships),
          _ => Err(()),
       }
    }
@@ -168,6 +213,14 @@ impl Reply {
          },
          Self::GuildMuteSettings => {
             serde_ignored::deserialize::<_, _, Answer<MuteSettings>>(json, &mut seen)
+               .map_err(|err| Drift::of(&err))?;
+         },
+         Self::GetSettings => {
+            serde_ignored::deserialize::<_, _, Answer<Settings>>(json, &mut seen)
+               .map_err(|err| Drift::of(&err))?;
+         },
+         Self::ListRelationships => {
+            serde_ignored::deserialize::<_, _, Answer<Vec<Relationship>>>(json, &mut seen)
                .map_err(|err| Drift::of(&err))?;
          },
       }
@@ -265,7 +318,68 @@ pub fn first_guild(reply: &str) -> Option<String> {
    guilds.ok.into_iter().next().map(|guild| guild.id)
 }
 
+/// A protobuf field of wire type 2, `bytes` under `number`.
+fn field(number: u8, bytes: &[u8]) -> Vec<u8> {
+   let mut out = vec![number << 3 | 2];
+   let mut len = bytes.len();
+   loop {
+      let [low, ..] = len.to_le_bytes();
+      len >>= 7;
+      if len == 0 {
+         out.push(low & 0x7F);
+         break;
+      }
+      out.push(low | 0x80);
+   }
+   out.extend_from_slice(bytes);
+   out
+}
+
 impl Discord {
+   pub const fn open_channel(&mut self, channel: u64) {
+      self.open = Some(channel);
+   }
+
+   pub const fn open(&self) -> Option<u64> {
+      self.open
+   }
+
+   /// Makes `user` a friend who is online.
+   pub fn befriend(&mut self, user: u64) {
+      self.online.push(user);
+   }
+
+   pub const fn shows_game(&self) -> bool {
+      !self.hidden
+   }
+
+   pub fn favorite(&mut self, url: &str) {
+      self.favorites.push(url.to_owned());
+   }
+
+   /// What `GET /users/@me/settings-proto/2` answers: the account's
+   /// `FrecencyUserSettings` in base64, with its favorite GIFs.
+   pub fn favorites_reply(&self) -> Vec<u8> {
+      #[derive(Serialize)]
+      struct Settings {
+         settings: String,
+      }
+
+      let gifs = self
+         .favorites
+         .iter()
+         .zip(1_u8..)
+         .flat_map(|(url, order)| {
+            let gif = [field(2, url.as_bytes()), vec![5 << 3, order]].concat();
+            field(1, &[field(1, url.as_bytes()), field(2, &gif)].concat())
+         })
+         .collect::<Vec<u8>>();
+      let settings = Settings {
+         settings: STANDARD.encode(field(2, &gifs)),
+      };
+      serde_json::to_vec(&settings).unwrap_or_default()
+   }
+
    const fn next(&self) -> u64 {
       FIRST + (self.servers.len() + self.channels.len() + self.users.len()) as u64
    }
@@ -542,6 +656,34 @@ impl Discord {
          Command::AckGuilds { guild_ids } => {
             self.ack(&guild_ids);
             return Some("null".to_owned());
+         },
+         Command::GetSettings => {
+            serde_json::to_string(&Settings {
+               show_current_game: !self.hidden,
+            })
+         },
+         Command::SetSetting {
+            key: SettingKey::ShowCurrentGame,
+            value,
+         } => {
+            self.hidden = !value;
+            return Some("null".to_owned());
+         },
+         Command::ListRelationships {
+            filter: RelationshipFilter::Online,
+         } => {
+            let friends = self
+               .online
+               .iter()
+               .map(|user| {
+                  Relationship {
+                     user_id: user.to_string(),
+                     name:    format!("user {user}"),
+                     status:  "online".to_owned(),
+                  }
+               })
+               .collect::<Vec<Relationship>>();
+            serde_json::to_string(&friends)
          },
       };
       reply.ok()

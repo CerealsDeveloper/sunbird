@@ -195,17 +195,43 @@ extern "C" fn message_delete(
    OK
 }
 
+/// The payload the last [`accept`] took, as the hooks before it left it.
+static TAKEN: Mutex<String> = Mutex::new(String::new());
+
 /// Accepts any payload, for the events [`stand_in_gateway_events`] adds.
-const extern "C" fn accept(
-   _store: *mut Store,
-   event: *const Event,
-   _ctx: *mut c_void,
-) -> HandlerResult {
+extern "C" fn accept(_store: *mut Store, event: *const Event, _ctx: *mut c_void) -> HandlerResult {
    // SAFETY: dispatch passes a live event.
-   if unsafe { (*event).data.len } == 0 {
+   let Some(data) = (unsafe { (*event).data.as_str() }).filter(|data| !data.is_empty()) else {
       return bad_payload();
-   }
+   };
+   data.clone_into(
+      &mut TAKEN
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner),
+   );
    OK
+}
+
+/// Moves the payload the last added event's handler took into `out` and
+/// returns its length, 0 when no handler took one since the last call or it
+/// is longer than `cap`.
+///
+/// # Safety
+///
+/// `out` points at `cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn stand_in_gateway_taken(out: *mut u8, cap: usize) -> usize {
+   let taken = std::mem::take(
+      &mut *TAKEN
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner),
+   );
+   if taken.len() > cap {
+      return 0;
+   }
+   // SAFETY: the caller gives `cap` writable bytes, and `taken` fits.
+   unsafe { out.copy_from_nonoverlapping(taken.as_ptr(), taken.len()) };
+   taken.len()
 }
 
 /// The table [`stand_in_gateway_events`] built, which replaces [`REGISTRY`].
