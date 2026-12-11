@@ -243,6 +243,19 @@ site=$(q "$site")
 discord=$(q "$discord")
 app=$(q "$app")
 copy="\$home/Sunbird.app"
+# Discord's own installer adds a phoenix-<version> folder for each build and
+# deletes old ones, so a saved build there gives way to the newest one.
+case \$discord in
+   */phoenix-[0-9]*/*)
+      builds=\${discord%/phoenix-[0-9]*/*}
+      rest=\${discord#"\$builds"/phoenix-*/}
+      newest=\$(for dir in "\$builds"/phoenix-[0-9]*.[0-9]*.[0-9]*; do
+         case \${dir##*/phoenix-} in *[!0-9.]* | *.*.*.*) continue ;; esac
+         [ -e "\$dir/\$rest" ] && printf '%s\\n' "\${dir##*/phoenix-}"
+      done | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)
+      [ -n "\$newest" ] && discord=\$builds/phoenix-\$newest/\$rest
+      ;;
+esac
 # Package 2.0.2 renamed the executable to "Discord Development".
 exe=\$(/usr/bin/plutil -extract CFBundleExecutable raw "\$discord/Contents/Info.plist" 2>/dev/null || echo Discord)
 # Intel Macs, and Apple silicon running Discord's Intel build under Rosetta,

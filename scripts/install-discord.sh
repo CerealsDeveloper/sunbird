@@ -555,6 +555,15 @@ $1"
       # list when the pin couldn't be fetched.
       [ -n "$pinned" ] || { echo "Couldn't fetch the build Sunbird supports from $builds" >&2; exit 1; }
       version=$(sed -n '1p' "$list" | cut -d'|' -f2)
+      # Like the launchers, never downgrade a build picked from the menu.
+      if [ -n "$installed" ] && awk -v a="$installed" -v b="$version" 'BEGIN {
+         n = split(a, x, "."); m = split(b, y, ".")
+         for (i = 1; i <= n || i <= m; i++) if (x[i] + 0 != y[i] + 0) exit !(x[i] + 0 > y[i] + 0)
+         exit 1
+      }'; then
+         echo "Discord $installed is newer than $version, the build Sunbird supports, so it stays."
+         exit 0
+      fi
       if [ "$version" = "$installed" ]; then
          echo "Discord $installed is up to date."
          # An earlier update may have replaced the app under a new name
