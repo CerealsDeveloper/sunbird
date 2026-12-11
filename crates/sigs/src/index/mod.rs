@@ -1014,19 +1014,30 @@ impl<'ix> Func<'ix> {
    /// macOS setters open with a 7-instruction stub saving their arguments.
    #[must_use]
    pub fn flat_steps(&self) -> Vec<Step> {
+      self.flat_steps_traced().0
+   }
+
+   /// [`Func::flat_steps`], and for each flattened step the index in
+   /// [`Func::steps`] of the step it came from: itself, or the call or jump
+   /// its stub replaced.
+   #[must_use]
+   pub fn flat_steps_traced(&self) -> (Vec<Step>, Vec<usize>) {
       const MOST: usize = 12;
       let mut flat = Vec::new();
-      for step in self.steps() {
+      let mut origins = Vec::new();
+      for (origin, step) in self.steps().into_iter().enumerate() {
          let (target, called) = match step.op {
             Op::Call(target) => (target, true),
             Op::Jump(target) if !(self.start..self.end).contains(&target) => (target, false),
             _ => {
                flat.push(step);
+               origins.push(origin);
                continue;
             },
          };
          let Some(mut stub) = self.ix.outlined(target, MOST) else {
             flat.push(step);
+            origins.push(origin);
             continue;
          };
          if let Some(last) = stub.last_mut() {
@@ -1041,9 +1052,10 @@ impl<'ix> Func<'ix> {
                _ => {},
             }
          }
+         origins.resize(origins.len() + stub.len(), origin);
          flat.extend(stub);
       }
-      flat
+      (flat, origins)
    }
 
    /// The addresses this function loads, in instruction order.

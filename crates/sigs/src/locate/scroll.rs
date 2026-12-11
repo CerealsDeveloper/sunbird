@@ -285,6 +285,18 @@ fn borrows_mut(ix: &Index<'_>, steps: &[Step], reg: Reg) -> Option<isize> {
 /// it: a branch that clears it to null can come before the writes in address
 /// order. ELF builds spill the field's address and reload it.
 fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize)> {
+   let mut writes = located_writes(ix, steps, base)
+      .into_iter()
+      .map(|(at, size, _)| (at, size))
+      .collect::<Vec<(isize, usize)>>();
+   writes.sort_unstable();
+   writes.dedup();
+   writes
+}
+
+/// [`biased_writes`] in instruction order, each with the address of the
+/// instruction that made it.
+fn located_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize, usize)> {
    let mut bias = HashMap::from([(base, 0_isize)]);
    let mut spills = HashMap::<(Reg, isize), isize>::new();
    let mut writes = Vec::new();
@@ -294,23 +306,23 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
          .into_iter()
          .filter_map(|access| {
             let at = bias.get(&access.base)?;
-            access.write.then_some((at + access.offset, access.size))
+            access.write.then_some((at + access.offset, access.size, step.at))
          })
-         .collect::<Vec<(isize, usize)>>();
+         .collect::<Vec<(isize, usize, usize)>>();
       // macOS copies 16 bytes as two 8-byte stores in a row, and arm64 as one
       // `stp d0, d1`.
       match (half, &here[..]) {
-         (_, &[(low, 8), (high, 8)]) if high == low + 8 => {
-            writes.push((low, 16));
+         (_, &[(low, 8, from), (high, 8, _)]) if high == low + 8 => {
+            writes.push((low, 16, from));
             half = None;
          },
-         (Some(low), &[(high, 8)]) if high == low + 8 => {
+         (Some(low), &[(high, 8, from)]) if high == low + 8 => {
             writes.pop();
-            writes.push((low, 16));
+            writes.push((low, 16, from));
             half = None;
          },
-         (_, &[(at, 8)]) => {
-            writes.push((at, 8));
+         (_, &[(at, 8, from)]) => {
+            writes.push((at, 8, from));
             half = Some(at);
          },
          _ => {
@@ -362,8 +374,6 @@ fn biased_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usize
          *at += by;
       }
    }
-   writes.sort_unstable();
-   writes.dedup();
    writes
 }
 
@@ -421,8 +431,10 @@ fn setter_layout(ix: &Index<'_>, func: &Func<'_>, borrow: usize) -> Option<(usiz
       value:  0,
    };
    let near = &tail[..tail.len().min(BORROW_REACH)];
-   // arm64 loads the flag and branches on it before anything replaces it.
-   let tested = |at: usize, step: &Step| {
+   // The addresses that run only while the flag reads zero. arm64 loads the
+   // flag and branches on it before anything replaces it: `cbnz` jumps away
+   // past the stores, `cbz` jumps to them.
+   let guarded = |at: usize, step: &Step| {
       let Op::Load {
          reg,
          base,
@@ -430,26 +442,44 @@ fn setter_layout(ix: &Index<'_>, func: &Func<'_>, borrow: usize) -> Option<(usiz
          size: 8,
       } = step.op
       else {
-         return step.op == unborrowed;
+         return (step.op == unborrowed).then_some(0..usize::MAX);
       };
-      base == cell
-         && offset == borrow
-         && near[at + 1..].iter().find_map(|next| {
-            match next.native {
-               Native::Arm64(Insn::Cbz { rt, .. }) if rt == reg => Some(true),
-               _ if next.writes & 1 << reg != 0 => Some(false),
-               _ => None,
-            }
-         }) == Some(true)
+      if base != cell || offset != borrow {
+         return None;
+      }
+      near[at + 1..].iter().find_map(|next| {
+         match next.native {
+            Native::Arm64(Insn::Cbz {
+               rt,
+               nonzero,
+               target,
+            }) if rt == reg => {
+               Some(match (nonzero, target > next.at) {
+                  (true, true) => Some(next.at + 4..target),
+                  (false, true) => Some(target..func.end),
+                  (_, false) => None,
+               })
+            },
+            _ if next.writes & 1 << reg != 0 => Some(None),
+            _ => None,
+         }
+      })?
    };
-   if !near.iter().enumerate().any(|(at, step)| tested(at, step)) {
+   let guarded = near
+      .iter()
+      .enumerate()
+      .find_map(|(at, step)| guarded(at, step))?;
+   let stores = located_writes(ix, tail, cell)
+      .into_iter()
+      .filter(|&(at, size, _)| size == 4 && at != borrow)
+      .collect::<Vec<(isize, usize, usize)>>();
+   // Both floats are written on the unborrowed path alone.
+   if !stores.iter().all(|&(_, _, from)| guarded.contains(&from)) {
       return None;
    }
-   let floats = biased_writes(ix, tail, cell)
-      .into_iter()
-      .filter(|&(at, size)| size == 4 && at != borrow)
-      .map(|(at, _)| at)
-      .collect::<Vec<isize>>();
+   let mut floats = stores.iter().map(|&(at, _, _)| at).collect::<Vec<isize>>();
+   floats.sort_unstable();
+   floats.dedup();
    let [x, y] = floats[..] else {
       return None;
    };
@@ -760,7 +790,8 @@ fn arm64_pushes(ix: &Index<'_>) -> Found<Vec<Pushed>> {
                return;
             };
             // The vector's address can reach `x0` through a copy, as in
-            // `pushed_wrappers`.
+            // `pushed_wrappers`, kept across a call only in a callee-saved
+            // register.
             let mut held = vec;
             let field = steps[at.saturating_sub(REACH)..at]
                .iter()
@@ -773,6 +804,9 @@ fn arm64_pushes(ix: &Index<'_>) -> Found<Vec<Pushed>> {
                         None
                      },
                      _ if prev.writes & 1 << held != 0 => Some(isize::MIN),
+                     _ if flow::calls(prev) && ix.isa.caller_saved() & 1 << held != 0 => {
+                        Some(isize::MIN)
+                     },
                      _ => None,
                   }
                });
@@ -824,6 +858,7 @@ fn drag_wrapper(ix: &Index<'_>, wrapper: &Func<'_>) -> Option<(usize, usize, usi
                Some(first) if first + 8 == at => {
                   bounds.push(first);
                   low = None;
+                  half = None;
                },
                _ => {
                   half = Some(at);
