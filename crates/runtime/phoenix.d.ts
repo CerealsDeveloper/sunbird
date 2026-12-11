@@ -1077,7 +1077,7 @@ declare namespace Phoenix {
     readonly bridge: Bridge;
     /// The plugin's own native library. Present with `native` once the user accepted it.
     readonly native?: Native;
-    /// `.theme.css` themes on Desktop Phoenix.
+    /// `.theme.css` and `.theme.json` themes, on Desktop Phoenix and on phones.
     readonly themes?: Themes;
     /// Spotify behaviors to turn off, on Desktop Phoenix.
     readonly spotify?: Spotify;
@@ -1118,12 +1118,13 @@ declare namespace Phoenix {
 
   /// A theme sets `--bg-primary`, `--bg-secondary`, `--bg-tertiary`, `--bg-elevated`,
   /// `--accent-color`, `--text-normal`, `--text-muted`, `--ui-border-color`, and `--radius-scale`
-  /// in a `.theme.css` or `.theme.json` file. Unloading the plugin that applied one brings back
-  /// Discord's colors.
+  /// in a `.theme.css` or `.theme.json` file. Phones also take Vendetta and Bunny themes and
+  /// color every slot a file names, but no `--radius-scale`. Unloading the plugin that applied one
+  /// brings back Discord's colors.
   interface Themes {
     /// Whether this Discord build's renderer could be themed.
     supported(): boolean;
-    /// The `*.theme.css` files in the themes folder, by file name.
+    /// The `*.theme.css` and `*.theme.json` files in the themes folder, by file name.
     list(): InstalledTheme[];
     /// Applies a theme from `list()` and keeps it after a restart until `clear()`, `setCss()`, or
     /// unloading the plugin.
@@ -1135,6 +1136,7 @@ declare namespace Phoenix {
     /// Returns the persisted quick-CSS overlay from `themes.json`.
     quickCss(): string;
     clear(): void;
+    /// Opens the themes folder in the file manager. Throws on phones, which have none.
     openThemesDir(): void;
   }
 

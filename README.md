@@ -212,7 +212,7 @@ Run `node web/tools/bundle-plugins.ts --out <dir> my-plugin` to bundle one plugi
 | `phoenix.discord` | Discord API calls in your session, plus request and response interceptors. |
 | `phoenix.fetch` | HTTP requests to other hosts. |
 | `phoenix.bridge` | Android host modules by number, for low-level work. |
-| `phoenix.themes` | `.theme.css` themes on Desktop Phoenix, when the current build supports them. |
+| `phoenix.themes` | `.theme.css` and `.theme.json` themes on Desktop Phoenix and phones, when the current build supports them. |
 
 Good bundled plugins to read next are [`silent-typing`](plugins/silent-typing/src/index.ts) for a four-line request interceptor, [`message-latency`](plugins/message-latency/src/index.ts) for settings with a gateway hook, [`hide-composer-buttons`](plugins/hide-composer-buttons/src/index.ts) for settings that add and remove UI as they change, and [`view-raw`](plugins/view-raw/src/index.ts) for a message action that opens a page.
 

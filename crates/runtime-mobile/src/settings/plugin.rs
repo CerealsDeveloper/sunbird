@@ -5,8 +5,6 @@ use phoenix_runtime::{
    PluginInfo,
    PluginState,
 };
-use phoenix_ui_mobile::Prop;
-use phoenix_wire::Value;
 
 use crate::settings::{
    Field,
@@ -18,6 +16,7 @@ use crate::settings::{
    rows::{
       InputKind,
       button_row,
+      danger,
       notice_section,
       section,
       select_row,
@@ -25,7 +24,6 @@ use crate::settings::{
       text_field,
       value_row,
    },
-   theme::Color,
    tree::Tree,
 };
 
@@ -68,22 +66,12 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
       actions.push(button_row("Reload", ICON_RELOAD, Some(Press::Reload(index)), false));
    }
    if plugin.installed {
-      let mut uninstall = button_row(
+      actions.push(danger(button_row(
          "Uninstall",
          ICON_UNINSTALL,
          Some(Press::Uninstall(index)),
          false,
-      );
-      // `root > row > [icon, label]`, both in the danger color.
-      if let Some(row) = uninstall.kids.first_mut() {
-         if let Some(icon) = row.kids.get_mut(0) {
-            icon.set(Prop::TINT, Some(Value::I64(Color::Error.argb())));
-         }
-         if let Some(label) = row.kids.get_mut(1) {
-            label.set(Prop::COLOR, Some(Value::I64(Color::Error.argb())));
-         }
-      }
-      actions.push(uninstall);
+      )));
    }
    if !actions.is_empty() {
       sections.push(section("", actions));

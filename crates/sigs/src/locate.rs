@@ -506,6 +506,7 @@ pub enum Family {
 }
 
 pub mod mobile;
+pub mod mobile_theme;
 
 const DESKTOP: &[Family] = &[Family::Desktop];
 const MOBILE: &[Family] = &[Family::Mobile];
@@ -930,6 +931,39 @@ pub const LOCATORS: &[Locator] = &[
       name:     "staff flag",
       families: ALL,
       run:      |ix| staff::staff(ix).map(|staff| staff.to_string()),
+   },
+   Locator {
+      name:     "color tables",
+      families: MOBILE,
+      run:      |ix| {
+         mobile_theme::color_tables(ix).map(|found| {
+            let cell = found.cell;
+            let mirrors = found
+               .mirrors
+               .iter()
+               .map(|mirror| format!("{:#x}", mirror.at))
+               .collect::<Vec<String>>()
+               .join(", ");
+            format!(
+               "table {:#x}, size {:#x} ({} slots), {} names, template {:#x} (base {}), cell \
+                {:#x} getter {:#x} (base +{:#x}, bytes +{:#x} +{:#x}, tag +{:#x}, colors \
+                +{:#x}), mirrors [{mirrors}]",
+               found.table.at,
+               found.size,
+               found.size / mobile_theme::SLOT,
+               found.names.len(),
+               found.template.slot,
+               found.template.base,
+               cell.key,
+               cell.getter,
+               cell.base,
+               cell.saturation,
+               cell.contrast,
+               cell.tag,
+               cell.colors
+            )
+         })
+      },
    },
    Locator {
       name:     "viewer star",
