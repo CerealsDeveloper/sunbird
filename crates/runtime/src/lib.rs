@@ -697,6 +697,19 @@ pub fn wasm_button_pressed(id: u64) {
    wasm::imports::pressed(id);
 }
 
+/// The mount slots wasm plugin `plugin` has a button in.
+#[must_use]
+pub fn wasm_slots(plugin: &str) -> Vec<MountSlot> {
+   wasm::imports::slots(plugin)
+}
+
+/// Presses the button wasm plugin `plugin` has in `slot`, and whether it has
+/// one.
+#[must_use]
+pub fn wasm_slot_press(plugin: &str, slot: MountSlot) -> bool {
+   wasm::imports::press_slot(plugin, slot)
+}
+
 /// Runs wasm action `action` on `message`, or its submenu row `child`.
 pub fn wasm_action_press(action: u64, child: Option<u32>, message: &str) {
    wasm::actions::press(action, child, message);

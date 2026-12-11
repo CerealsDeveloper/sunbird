@@ -24,6 +24,10 @@ use std::{
    time::Duration,
 };
 
+use phoenix_runtime::{
+   Chosen,
+   MountSlot,
+};
 use serde::{
    Deserialize,
    Serialize,
@@ -70,9 +74,18 @@ struct Health {
 
 #[derive(Deserialize)]
 struct Plugin {
-   name:    String,
-   enabled: bool,
-   error:   Option<String>,
+   name:     String,
+   enabled:  bool,
+   error:    Option<String>,
+   #[serde(default)]
+   settings: Vec<Held>,
+}
+
+/// A plugin's setting and what it is set to.
+#[derive(Deserialize)]
+struct Held {
+   key:   String,
+   value: Option<Chosen>,
 }
 
 /// The most fields of a reply the harness does not play that a report names.
@@ -329,6 +342,141 @@ fn script(shell: &str, token: &str, step: &'static str, body: &str) -> Result<St
 /// When the debug shell or curl cannot be asked, or the test server is not
 /// set up.
 pub fn read_state(shell: &str, token: &str, bot_token: &str) -> Result<Report, Error> {
+   muted_ping(shell, token, bot_token, "after the ack", |server| {
+      let acked = format!(r#"{{"type":"ack_guilds","guild_ids":["{server}"]}}"#);
+      ask(shell, token, "POST", "/commands", acked.as_bytes()).map(drop)
+   })
+}
+
+#[derive(Serialize)]
+struct Press {
+   slot: MountSlot,
+}
+
+#[derive(Serialize)]
+struct Set<'a> {
+   key:   &'a str,
+   value: Chosen,
+}
+
+/// Checks the read-all plugin on the client at `shell` against its tests on
+/// the harness's Discord.
+///
+/// The bot pings the account in the muted channel [`read_state`] uses, and a
+/// press on the button read-all has in the server list must clear that ping
+/// from the server's badge. `wasm`, the built `plugins/read-all`, replaces
+/// the client's own first, which may be older than the tests. A read-all
+/// that was off is turned on for the probe and off again after it, and for
+/// the press its setting of servers to skip names every server but the test
+/// one, so the account's other servers stay as they were.
+///
+/// # Errors
+///
+/// When the debug shell or curl cannot be asked, or the test server or the
+/// plugin is not there.
+pub fn read_all(shell: &str, token: &str, bot_token: &str, wasm: &[u8]) -> Result<Report, Error> {
+   const PLUGIN: &str = "read-all";
+   const SKIPPED: &str = "blacklistedGuildIds";
+   let shape = |path: &str| {
+      Error::Shape {
+         path: path.to_owned(),
+      }
+   };
+   ask(shell, token, "PUT", &format!("/plugins/{PLUGIN}"), wasm)?;
+   let plugins = ask(shell, token, "GET", "/plugins", &[])?;
+   let plugins = serde_json::from_str::<Vec<Plugin>>(&plugins).map_err(|_| shape("/plugins"))?;
+   let Some(plugin) = plugins.iter().find(|plugin| plugin.name == PLUGIN) else {
+      return Err(Error::Fixture {
+         missing: format!("no plugin {PLUGIN}"),
+      });
+   };
+   let switch = |turn: &str| {
+      let path = format!("/plugins/{PLUGIN}/{turn}");
+      ask(shell, token, "POST", &path, &[]).map(drop)
+   };
+   if !plugin.enabled {
+      switch("enable")?;
+   }
+   thread::sleep(SETTLE);
+
+   let skipped = plugin
+      .settings
+      .iter()
+      .find_map(|held| {
+         match &held.value {
+            Some(Chosen::Text(ids)) if held.key == SKIPPED => Some(ids.as_str()),
+            _ => None,
+         }
+      })
+      .unwrap_or_default();
+   let setting = format!("/plugins/{PLUGIN}/setting");
+   let skip = |ids: String| {
+      let set = serde_json::to_vec(&Set {
+         key:   SKIPPED,
+         value: Chosen::Text(ids),
+      })
+      .map_err(|_| shape(&setting))?;
+      ask(shell, token, "POST", &setting, &set).map(drop)
+   };
+
+   let buttons = format!("/plugins/{PLUGIN}/buttons");
+   let found = ask(shell, token, "GET", &buttons, &[]).and_then(|slots| {
+      serde_json::from_str::<Vec<MountSlot>>(&slots).map_err(|_| shape(&buttons))
+   });
+   let report = found.and_then(|slots| {
+      if !slots.contains(&MountSlot::ServerList) {
+         return Ok(Report {
+            failures: vec![format!("{PLUGIN} has no button in the server list")],
+            notes:    Vec::new(),
+         });
+      }
+      let press = serde_json::to_vec(&Press {
+         slot: MountSlot::ServerList,
+      })
+      .map_err(|_| shape(&buttons))?;
+      muted_ping(
+         shell,
+         token,
+         bot_token,
+         "after read-all's button",
+         |server| {
+            let guilds = ask(
+               shell,
+               token,
+               "POST",
+               "/commands",
+               br#"{"type":"list_guilds"}"#,
+            )?;
+            let guilds = discord::guild_ids(&guilds).ok_or_else(|| shape("/commands"))?;
+            let others = guilds.iter().map(String::as_str).filter(|id| *id != server);
+            let already = skipped
+               .split(',')
+               .map(str::trim)
+               .filter(|id| !id.is_empty());
+            skip(others.chain(already).collect::<Vec<&str>>().join(","))?;
+            ask(shell, token, "POST", &buttons, &press).map(drop)
+         },
+      )
+   });
+   let restored = skip(skipped.to_owned());
+   if !plugin.enabled {
+      switch("disable")?;
+   }
+   restored?;
+   report
+}
+
+/// Has the bot ping the account in its muted test channel, runs `clear` with
+/// the test server's id, and reports where the client differs from what the
+/// harness's Discord plays before the ping, after it and after an ack, which
+/// is what `clear` must come to.
+fn muted_ping(
+   shell: &str,
+   token: &str,
+   bot_token: &str,
+   cleared: &'static str,
+   clear: impl Fn(&str) -> Result<(), Error>,
+) -> Result<Report, Error> {
    let found = script(
       shell,
       token,
@@ -382,7 +530,7 @@ pub fn read_state(shell: &str, token: &str, bot_token: &str) -> Result<Report, E
    let messages = format!("/channels/{}/messages", fixture.channel);
    let (posted, message) = bot(bot_token, "POST", &messages, Some(&ping))?;
    let pinged = seen()?;
-   ack()?;
+   let ran = clear(&fixture.server);
    let acked = seen()?;
 
    let mut report = Report::default();
@@ -399,6 +547,7 @@ pub fn read_state(shell: &str, token: &str, bot_token: &str) -> Result<Report, E
             .push(format!("the bot left its ping in the channel: {deleted}"));
       }
    }
+   ran?;
    if posted != "200" {
       report
          .failures
@@ -411,7 +560,7 @@ pub fn read_state(shell: &str, token: &str, bot_token: &str) -> Result<Report, E
          .push("the harness's Discord could not play a muted ping".to_owned());
       return Ok(report);
    };
-   let steps = ["before the ping", "after the ping", "after the ack"];
+   let steps = ["before the ping", "after the ping", cleared];
    for ((step, real), fake) in steps.into_iter().zip([before, pinged, acked]).zip(played) {
       if real == fake {
          report.notes.push(format!("{step}: {real}"));

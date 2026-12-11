@@ -1807,6 +1807,8 @@ impl<T: Send> native::HostWithStore<T> for HasSelf<Guest> {
 struct Mount {
    session: Weak<Session>,
    tag:     u32,
+   /// The plugin and slot of a button in a mount slot.
+   placed:  Option<(String, MountSlot)>,
 }
 
 static MOUNTS: Mutex<BTreeMap<u64, Mount>> = Mutex::new(BTreeMap::new());
@@ -2095,6 +2097,7 @@ impl Guest {
          mounts.insert(button, Mount {
             session: self.session.clone(),
             tag,
+            placed: None,
          });
       }
       for button in &before {
@@ -2483,7 +2486,8 @@ impl ui::Host for Guest {
       node.mounted = Some(id);
       lock(&MOUNTS).insert(id, Mount {
          session: self.session.clone(),
-         tag:    node.tag,
+         tag:     node.tag,
+         placed:  Some((self.plugin.name.clone(), slot)),
       });
       drop(node);
       self
@@ -2532,6 +2536,7 @@ impl ui::Host for Guest {
       lock(&MOUNTS).insert(id, Mount {
          session: self.session.clone(),
          tag,
+         placed: None,
       });
       self
          .table
@@ -2733,6 +2738,27 @@ pub(crate) fn place_here() -> Place {
 /// Sends a press to the plugin that mounted the button with platform id `id`.
 pub fn pressed(id: u64) {
    send_mounted(id, None, UiEvent::Press);
+}
+
+/// The slots `plugin` has a button in.
+#[must_use]
+pub fn slots(plugin: &str) -> Vec<MountSlot> {
+   lock(&MOUNTS)
+      .values()
+      .filter_map(|mount| mount.placed.as_ref())
+      .filter(|(owner, _)| owner == plugin)
+      .map(|&(_, slot)| slot)
+      .collect()
+}
+
+/// Presses the button `plugin` has in `slot`, and whether it has one.
+#[must_use]
+pub fn press_slot(plugin: &str, slot: MountSlot) -> bool {
+   let id = lock(&MOUNTS).iter().find_map(|(&id, mount)| {
+      let (owner, placed) = mount.placed.as_ref()?;
+      (owner == plugin && *placed == slot).then_some(id)
+   });
+   id.inspect(|&id| pressed(id)).is_some()
 }
 
 /// A press on the dropdown row of button `id` sending `toggled` to `tag`.

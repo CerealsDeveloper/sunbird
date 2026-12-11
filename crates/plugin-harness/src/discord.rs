@@ -361,8 +361,13 @@ pub fn muted_ping() -> Option<[Seen; 3]> {
 
 /// The id of the first server in a client's answer to `list_guilds`.
 pub fn first_guild(reply: &str) -> Option<String> {
+   guild_ids(reply)?.into_iter().next()
+}
+
+/// The ids of the servers in a client's answer to `list_guilds`.
+pub fn guild_ids(reply: &str) -> Option<Vec<String>> {
    let guilds = serde_json::from_str::<Answer<Vec<Guild<'_>>>>(reply).ok()?;
-   guilds.ok.into_iter().next().map(|guild| guild.id)
+   Some(guilds.ok.into_iter().map(|guild| guild.id).collect())
 }
 
 /// A protobuf field of wire type 2, `bytes` under `number`.

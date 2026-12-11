@@ -44,6 +44,7 @@ pub use probe::{
    Report,
    canary,
    probe,
+   read_all,
    read_state,
 };
 pub use recorder::Host;
