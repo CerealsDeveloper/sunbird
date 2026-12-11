@@ -15,6 +15,7 @@
 use std::{
    borrow::Cow,
    collections::BTreeSet,
+   fmt,
    path::Path,
    str::FromStr,
 };
@@ -126,7 +127,6 @@ impl FromStr for Reply {
 /// What a client wraps a command's reply in.
 #[derive(Deserialize)]
 struct Answer<T> {
-   #[expect(dead_code, reason = "parsed to check its shape")]
    ok: T,
 }
 
@@ -139,7 +139,7 @@ impl Reply {
    ///
    /// When the reply no longer parses as the struct, so a field this Discord
    /// plays is gone, renamed or of another type.
-   pub fn check(self, reply: &str) -> Result<BTreeSet<String>, serde_json::Error> {
+   pub fn check(self, reply: &str) -> Result<BTreeSet<String>, Drift> {
       let mut extra = BTreeSet::new();
       let mut seen = |path: serde_ignored::Path<'_>| {
          let path = path
@@ -159,17 +159,110 @@ impl Reply {
       let json = &mut serde_json::Deserializer::from_str(reply);
       match self {
          Self::ListGuilds => {
-            serde_ignored::deserialize::<_, _, Answer<Vec<Guild<'_>>>>(json, &mut seen)?;
+            serde_ignored::deserialize::<_, _, Answer<Vec<Guild<'_>>>>(json, &mut seen)
+               .map_err(|err| Drift::of(&err))?;
          },
          Self::ListUnreadChannels => {
-            serde_ignored::deserialize::<_, _, Answer<Vec<Unread>>>(json, &mut seen)?;
+            serde_ignored::deserialize::<_, _, Answer<Vec<Unread>>>(json, &mut seen)
+               .map_err(|err| Drift::of(&err))?;
          },
          Self::GuildMuteSettings => {
-            serde_ignored::deserialize::<_, _, Answer<MuteSettings>>(json, &mut seen)?;
+            serde_ignored::deserialize::<_, _, Answer<MuteSettings>>(json, &mut seen)
+               .map_err(|err| Drift::of(&err))?;
          },
       }
       Ok(extra)
    }
+}
+
+/// Why a client's reply no longer parses, without any of the reply in it.
+#[derive(Debug, flub::Error)]
+#[error("{what} (column {column})")]
+pub struct Drift {
+   what:   String,
+   column: usize,
+}
+
+impl Drift {
+   fn of(err: &serde_json::Error) -> Self {
+      // Any other message of serde's can quote the reply.
+      let message = err.to_string();
+      let what = message
+         .split(" at line ")
+         .next()
+         .filter(|what| what.starts_with("missing field"))
+         .map_or_else(|| format!("{:?}", err.classify()), str::to_owned);
+      Self {
+         what,
+         column: err.column(),
+      }
+   }
+}
+
+/// How one channel and its server look to the account.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Seen {
+   /// The server's icon shows the unread dot.
+   pub unread:   bool,
+   /// The number on the server's badge.
+   pub mentions: u32,
+   /// `list_unread_channels` lists the channel.
+   pub listed:   bool,
+}
+
+impl Seen {
+   /// Reads `channel` of `server` out of a client's answers to `list_guilds`
+   /// and `list_unread_channels`.
+   pub fn of(guilds: &str, unread: &str, server: &str, channel: &str) -> Option<Self> {
+      let guilds = serde_json::from_str::<Answer<Vec<Guild<'_>>>>(guilds).ok()?;
+      let unread = serde_json::from_str::<Answer<Vec<Unread>>>(unread).ok()?;
+      let guild = guilds.ok.into_iter().find(|guild| guild.id == server)?;
+      Some(Self {
+         unread:   guild.unread,
+         mentions: guild.mentions,
+         listed:   unread.ok.iter().any(|entry| entry.channel_id == channel),
+      })
+   }
+}
+
+impl fmt::Display for Seen {
+   fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+      let Self {
+         unread,
+         mentions,
+         listed,
+      } = self;
+      write!(out, "unread {unread}, {mentions} mentions, listed {listed}")
+   }
+}
+
+/// What this Discord shows for a muted channel before a ping in it, after
+/// the ping, and once its server is acked: what a real client must show too.
+pub fn muted_ping() -> Option<[Seen; 3]> {
+   let mut discord = Discord::default();
+   let server = discord.add_server();
+   let channel = discord.add_channel(Some(server));
+   discord.mute_channel(channel);
+   let (server_id, channel_id) = (server.to_string(), channel.to_string());
+
+   let seen = |discord: &mut Discord| {
+      let wrap = |ok: String| format!(r#"{{"ok":{ok}}}"#);
+      let guilds = wrap(discord.command(r#"{"type":"list_guilds"}"#)?);
+      let unread = wrap(discord.command(r#"{"type":"list_unread_channels"}"#)?);
+      Seen::of(&guilds, &unread, &server_id, &channel_id)
+   };
+   let before = seen(&mut discord)?;
+   discord.post(channel, 1);
+   let pinged = seen(&mut discord)?;
+   discord.command(&format!(r#"{{"type":"ack_guilds","guild_ids":["{server}"]}}"#))?;
+   let acked = seen(&mut discord)?;
+   Some([before, pinged, acked])
+}
+
+/// The id of the first server in a client's answer to `list_guilds`.
+pub fn first_guild(reply: &str) -> Option<String> {
+   let guilds = serde_json::from_str::<Answer<Vec<Guild<'_>>>>(reply).ok()?;
+   guilds.ok.into_iter().next().map(|guild| guild.id)
 }
 
 impl Discord {

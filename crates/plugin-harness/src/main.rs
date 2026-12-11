@@ -18,6 +18,16 @@
 //! libdiscord's `<command>` on stdin and checks it against the reply the
 //! harness's Discord plays. It prints the fields the client sends that the
 //! harness lacks, and exits 1 when the answer no longer fits.
+//!
+//! `plugin-harness probe <host:port>` asks a running client's debug shell,
+//! with its token in `SUNBIRD_DEBUG_TOKEN`: every hook landed, every plugin
+//! that is on started, and the client's answers fit those contracts. It only
+//! reads, and exits 1 when one of them does not hold. With `read-state` after
+//! the address it instead pings the account in a muted channel of its test
+//! server and checks that the client shows what the harness's Discord plays.
+//! With `canary <canary.wasm>` it installs the built `plugins/canary` for a
+//! moment and fails on a place the client refused it or when Discord drew
+//! none of its decorations, which needs a channel with messages on screen.
 
 use std::{
    collections::BTreeMap,
@@ -61,13 +71,21 @@ use plugin_harness::{
 };
 
 const USAGE: &str = "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> \
-                     [plugin]\n       plugin-harness contract <command>";
+                     [plugin]\n       plugin-harness contract <command>\n       plugin-harness probe \
+                     <host:port> [read-state | canary <canary.wasm>]";
 
 fn main() -> misstep::Result<ExitCode> {
    misstep::install_panic_hook();
    let args = env::args().skip(1).collect::<Vec<String>>();
    match args.as_slice() {
       [contract, command] if contract == "contract" => check(command),
+      [probe, shell] if probe == "probe" => live(shell, &Probe::Shapes),
+      [probe, shell, rules] if probe == "probe" && rules == "read-state" => {
+         live(shell, &Probe::ReadState)
+      },
+      [probe, shell, canary, wasm] if probe == "probe" && canary == "canary" => {
+         live(shell, &Probe::Canary(fs::read(wasm).with_context(|| wasm.clone())?))
+      },
       [_, _, plugins, host] => every(&args, Path::new(plugins), host),
       [stand_in, events, plugins, host, name] => {
          let host = host.parse::<Host>().ok().context(USAGE)?;
@@ -95,18 +113,42 @@ fn check(command: &str) -> misstep::Result<ExitCode> {
          }
          Ok(ExitCode::SUCCESS)
       },
-      Err(err) => {
-         // Any other message of serde's can quote the answer.
-         let message = err.to_string();
-         let what = message
-            .split(" at line ")
-            .next()
-            .filter(|what| what.starts_with("missing field"))
-            .map_or_else(|| format!("{:?}", err.classify()), str::to_owned);
-         println!("{command} no longer fits: {what} (column {})", err.column());
+      Err(drift) => {
+         println!("{command} no longer fits: {drift}");
          Ok(ExitCode::FAILURE)
       },
    }
+}
+
+/// What `probe` checks on a running client.
+enum Probe {
+   Shapes,
+   ReadState,
+   /// With the built canary plugin.
+   Canary(Vec<u8>),
+}
+
+/// Probes the client whose debug shell is at `shell`.
+fn live(shell: &str, probe: &Probe) -> misstep::Result<ExitCode> {
+   let token = env::var("SUNBIRD_DEBUG_TOKEN").context("SUNBIRD_DEBUG_TOKEN is not set")?;
+   let token = token.trim();
+   let report = match probe {
+      Probe::Shapes => plugin_harness::probe(shell, token)?,
+      Probe::ReadState => plugin_harness::read_state(shell, token)?,
+      Probe::Canary(wasm) => plugin_harness::canary(shell, token, wasm)?,
+   };
+   for note in &report.notes {
+      println!("note  {note}");
+   }
+   for failure in &report.failures {
+      println!("FAIL  {failure}");
+   }
+   println!("{} failed", report.failures.len());
+   Ok(if report.failures.is_empty() {
+      ExitCode::SUCCESS
+   } else {
+      ExitCode::FAILURE
+   })
 }
 
 /// Starts each plugin in `plugins` in a child process and counts how they end.
