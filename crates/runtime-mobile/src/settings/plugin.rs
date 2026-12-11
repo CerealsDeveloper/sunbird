@@ -54,12 +54,16 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
       sections.push(section("Settings", rows));
    }
    sections.extend(fields);
-   let mut actions = vec![button_row(
-      "Edit code",
-      ICON_CONSOLE,
-      Some(Press::EditCode(index)),
-      true,
-   )];
+   // A wasm plugin is a compiled binary, with no source to edit.
+   let mut actions = Vec::new();
+   if !phoenix_runtime::runs_wasm(&plugin.name) {
+      actions.push(button_row(
+         "Edit code",
+         ICON_CONSOLE,
+         Some(Press::EditCode(index)),
+         true,
+      ));
+   }
    if plugin.state.supported() {
       actions.push(button_row("Reload", ICON_RELOAD, Some(Press::Reload(index)), false));
    }
@@ -81,7 +85,9 @@ pub fn plugin_sections(index: usize, plugin: &PluginInfo) -> Vec<Tree> {
       }
       actions.push(uninstall);
    }
-   sections.push(section("", actions));
+   if !actions.is_empty() {
+      sections.push(section("", actions));
+   }
    let mut info = vec![value_row("Name", &plugin.name)];
    for (label, value) in [
       ("Version", &plugin.header.version),

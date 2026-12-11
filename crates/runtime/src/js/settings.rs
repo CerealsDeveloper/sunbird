@@ -197,6 +197,16 @@ pub fn settings_object<'js>(ctx: &Ctx<'js>, plugin: &str) -> rquickjs::Result<Ob
          define(&ctx, &name, &schema)
       })?,
    )?;
+   let name = plugin.to_owned();
+   settings.set(
+      "requestRestart",
+      Function::new(ctx.clone(), move || crate::request_restart(&name))?,
+   )?;
+   let name = plugin.to_owned();
+   settings.set(
+      "cancelRestart",
+      Function::new(ctx.clone(), move || crate::cancel_restart(&name))?,
+   )?;
    Ok(settings)
 }
 

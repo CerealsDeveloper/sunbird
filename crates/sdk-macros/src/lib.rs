@@ -112,6 +112,9 @@ struct Manifest {
    unlisted:    bool,
    #[serde(skip_serializing_if = "Option::is_none")]
    min_sunbird: Option<String>,
+   /// Offers a restart after its switch or settings change.
+   #[serde(skip_serializing_if = "std::ops::Not::not")]
+   restart:     bool,
 }
 
 struct Plugin {
@@ -159,13 +162,14 @@ impl Parse for Plugin {
             "warning" => manifest.warning = Some(input.parse::<LitStr>()?.value()),
             "enabled" => manifest.enabled = Some(input.parse::<LitBool>()?.value),
             "unlisted" => manifest.unlisted = input.parse::<LitBool>()?.value,
+            "restart" => manifest.restart = input.parse::<LitBool>()?.value,
             "tags" => tags = Some(input.parse::<syn::Path>()?),
             "settings" => settings = Some(input.parse::<Ident>()?),
             _ => {
                return Err(syn::Error::new(
                   key.span(),
                   "expected tags, settings, grants, description, version, author, enabled, \
-                   platform, warning, unlisted or min_sunbird",
+                   platform, warning, unlisted, restart or min_sunbird",
                ));
             },
          }

@@ -303,7 +303,11 @@ impl Settings {
          PageKind::Install => {
             (
                "Install plugin".to_owned(),
-               install_sections(self.install_status.as_ref(), &self.plugins),
+               install_sections(
+                  self.install_status.as_ref(),
+                  &self.plugins,
+                  &self.installing,
+               ),
             )
          },
          PageKind::Code(index) => {
@@ -587,6 +591,13 @@ impl Settings {
       let Some(page) = self.screen.as_mut().and_then(|screen| screen.stack.pop()) else {
          return Vec::new();
       };
+      if self
+         .screen
+         .as_ref()
+         .is_some_and(|screen| screen.stack.is_empty())
+      {
+         phoenix_runtime::offer_pending_restart();
+      }
       self.forget(&page.ids);
       let mut ops = self.navigator_ops();
       ops.push(Op::Delete { ids: page.ids });

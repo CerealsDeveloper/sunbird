@@ -6,6 +6,7 @@ use phoenix_runtime::{
 };
 use phoenix_ui_mobile::{
    Prop,
+   prop,
    templates,
 };
 use phoenix_wire::Value;
@@ -20,6 +21,7 @@ use crate::settings::{
    cards::{
       BLURPLE,
       GREEN,
+      RED,
       badge,
       bar,
       card,
@@ -312,8 +314,9 @@ fn discord_item() -> Option<Tree> {
    None
 }
 
-/// The site's plugins, each with a switch that installs or uninstalls it.
-fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
+/// The site's plugins, each with an Install button, or Uninstall once
+/// downloaded. One bundled in the APK cannot go.
+fn listed_rows(plugins: &[PluginInfo], installing: &[String]) -> Vec<Tree> {
    let listed = match phoenix_runtime::update::catalog() {
       Catalog::Unfetched | Catalog::Loading => {
          return vec![button_row(
@@ -341,21 +344,46 @@ fn listed_rows(plugins: &[PluginInfo]) -> Vec<Tree> {
          if !plugin.platform.supported() || present.is_some_and(|other| !other.state.supported()) {
             return value_row(&plugin.name, "Unsupported");
          }
-         let on = present.is_some_and(|other| other.installed || other.state.is_on());
          let subtitle = plugin.warning.as_ref().map_or_else(
             || plugin.description.clone(),
             |warning| format!("{} \u{26A0} {warning}", plugin.description),
          );
-         switch_row(
-            Some(ICON_PLUGIN),
-            &plugin.name,
-            Some(&subtitle),
-            on,
-            Press::Listed(index),
-            Press::Listed(index),
-         )
+         let trailing = match present {
+            None if installing.contains(&plugin.name) => {
+               label("Installing...", 14.0, 600, Color::Muted.argb())
+            },
+            None => pill("Install", Press::Listed(index)),
+            Some(other) if other.installed => {
+               let mut button = pill("Uninstall", Press::Listed(index));
+               button.set(prop!("background"), Some(Value::I64(RED)));
+               button.set(prop!("activeBackground"), Some(Value::I64(RED & 0xCCFF_FFFF)));
+               button
+            },
+            Some(_) => label("Installed", 14.0, 600, Color::Muted.argb()),
+         };
+         listed_row(&plugin.name, &subtitle, trailing)
       })
       .collect()
+}
+
+/// A switch row's layout with `trailing` in the switch's place.
+fn listed_row(title: &str, subtitle: &str, trailing: Tree) -> Tree {
+   let mut root = switch_row(
+      Some(ICON_PLUGIN),
+      title,
+      Some(subtitle),
+      false,
+      Press::Back,
+      Press::Back,
+   );
+   root.press = None;
+   root.set(Prop::ACCESSIBILITY_CHECKED, None);
+   root.set(Prop::ON, None);
+   root.set(Prop::ROLE, None);
+   if let Some(slot) = root.kids.first_mut().and_then(|row| row.kids.get_mut(2)) {
+      *slot = trailing;
+   }
+   root
 }
 
 fn debug_section() -> Tree {
@@ -387,9 +415,13 @@ fn debug_section() -> Tree {
    section("Debug", debug_rows)
 }
 
-pub fn install_sections(status: Option<&(String, i64)>, plugins: &[PluginInfo]) -> Vec<Tree> {
+pub fn install_sections(
+   status: Option<&(String, i64)>,
+   plugins: &[PluginInfo],
+   installing: &[String],
+) -> Vec<Tree> {
    let mut sections = vec![
-      section("From Sunbird", listed_rows(plugins)),
+      section("From Sunbird", listed_rows(plugins, installing)),
       section("From a URL", vec![text_field(
          Field::Install,
          Some(ICON_PLUGIN),

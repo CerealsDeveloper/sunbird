@@ -147,6 +147,8 @@ struct Manifest {
    #[serde(default)]
    enabled:     Option<bool>,
    min_sunbird: Option<String>,
+   #[serde(default)]
+   restart:     bool,
 }
 
 impl Manifest {
@@ -674,6 +676,7 @@ impl Host {
          author:      manifest.author,
          default_off: manifest.enabled == Some(false),
          min_sunbird: manifest.min_sunbird,
+         restart:     manifest.restart,
       };
       let token = token();
       let plugin = Arc::new(Plugin {

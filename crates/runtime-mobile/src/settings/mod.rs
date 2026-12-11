@@ -233,6 +233,8 @@ struct Settings {
    force_seq:      i64,
    /// What the last install did, shown on the install page.
    install_status: Option<(String, i64)>,
+   /// Site plugins downloading now, whose rows offer no button meanwhile.
+   installing:     Vec<String>,
 }
 
 static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
@@ -252,6 +254,7 @@ static SETTINGS: LazyLock<Mutex<Settings>> = LazyLock::new(|| {
       log_rows:       HashMap::new(),
       force_seq:      1 << 40,
       install_status: None,
+      installing:     Vec::new(),
    })
 });
 

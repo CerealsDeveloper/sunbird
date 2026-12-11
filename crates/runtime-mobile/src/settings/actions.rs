@@ -16,6 +16,7 @@ use crate::settings::{
    LOG_QUEUED,
    Press,
    TITLE,
+   WORKER,
    settings,
    theme::Color,
 };
@@ -220,8 +221,8 @@ fn check_updates() {
    std::thread::spawn(crate::discord_update::check);
 }
 
-/// Flips a listed plugin's switch. An absent plugin installs, an installed one
-/// uninstalls, and one bundled in the APK, which cannot go, turns on or off.
+/// Installs a plugin the site lists, or uninstalls a downloaded copy. One
+/// bundled in the APK stays.
 fn listed(index: usize) {
    let Catalog::Loaded(listed) = phoenix_runtime::update::catalog() else {
       return;
@@ -236,15 +237,25 @@ fn listed(index: usize) {
       .cloned();
    match present {
       None => {
-         installed(
-            phoenix_runtime::update::install_listed(&plugin.name),
-            &plugin.name,
-         );
+         let name = plugin.name.clone();
+         {
+            let mut state = settings();
+            if state.installing.contains(&name) {
+               return;
+            }
+            state.installing.push(name.clone());
+         }
+         // Off the worker, so the page shows the download while it runs and
+         // a second tap finds it underway.
+         std::thread::spawn(move || {
+            installed(phoenix_runtime::update::install_listed(&name), &name);
+            settings().installing.retain(|other| *other != name);
+            if let Some(worker) = WORKER.get() {
+               let _ = worker.send(Job::Refresh);
+            }
+         });
       },
-      Some(info) if !info.installed => {
-         phoenix_runtime::set_enabled(&info.name, !info.state.is_on());
-      },
-      Some(info) => {
+      Some(info) if info.installed => {
          settings().install_status = Some(match phoenix_runtime::uninstall(&info.name) {
             Ok(outcome) => {
                (
@@ -255,6 +266,7 @@ fn listed(index: usize) {
             Err(err) => (format!("Uninstall failed: {err}"), Color::Error.argb()),
          });
       },
+      Some(_) => {},
    }
 }
 

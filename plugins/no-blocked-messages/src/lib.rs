@@ -440,6 +440,7 @@ struct NoBlockedMessages;
    description: "Hides messages from blocked (and optionally ignored) users completely",
    version: "1.2.0",
    author: "Nachtasyl",
+   restart: true,
    tags: Hook,
    settings: Options,
 )]

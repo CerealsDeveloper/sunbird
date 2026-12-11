@@ -92,9 +92,11 @@ The debug shell answers anyone on loopback and `/eval` runs JS with the Discord 
 - Unsafe blocks: every `unsafe` block needs a short `// SAFETY:` comment stating the actual invariant (buffer bounds, live pointer provenance, single-threaded init) rather than restating the call.
 - Errors: use flub in libraries and misstep in binaries. Untrusted input, including anything read from Phoenix, returns an error and never panics (a panic inside Discord's process kills the app).
 - Binary locators: anything that finds addresses or offsets in Discord's binaries lives in `crates/sigs` and returns `Found`, so `sigscan check` covers it on every pinned build in circus and on the latest Android alpha in the daily check workflow. A plugin's native library (`crates/runtime/src/native.rs`) locates what only it patches itself, over the index Sunbird lends through `Api::index` (`Index::from_parts`), caches the result, and keeps its own check against a Discord executable (shader-background's `locate::check`). Never fall back to a hardcoded offset seen on one build; when it doesn't decode, leave that feature off.
+- Debloating: never remove an added API or feature (a WIT function, a `phoenix` member, a manifest field, a settings behavior) to simplify, even when nothing in this repo calls it, since plugins outside the repo may. Dead code, internals nothing can reach, is a different matter and can go.
 - Types: return named enums over nested `Option`s, and use serde structs over raw `serde_json::Value`.
 - Comments: say why, and only when the reason isn't obvious from the code (a host quirk, a measured number, a version). No comments that restate code or narrate history, and no em dashes in comments, docstrings, or commit messages (use commas, colons, or parentheses).
 - Commits: subjects read `area: lowercase imperative` (for example `runtime: add select settings`). Bodies are optional and explain why. Never add AI co-author trailers.
+- Commit size: one commit per change, carrying everything that change needs (runtime, platforms, plugins, docs), rather than a string of small commits that each touch one file or fix the one before. Squash fixups into the commit they fix before uploading, and keep unrelated changes in separate commits.
 
 ## Review
 

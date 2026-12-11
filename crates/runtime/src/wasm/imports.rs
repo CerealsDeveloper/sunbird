@@ -477,6 +477,14 @@ pub fn setting_of(spec: &settings::Spec, chosen: Option<&Chosen>) -> Setting {
 }
 
 impl settings::Host for Guest {
+   fn request_restart(&mut self) {
+      crate::request_restart(&self.plugin.name);
+   }
+
+   fn cancel_restart(&mut self) {
+      crate::cancel_restart(&self.plugin.name);
+   }
+
    fn define(&mut self, specs: Vec<settings::Spec>) {
       *lock(&self.plugin.specs) = specs;
       self.sync_holds();
