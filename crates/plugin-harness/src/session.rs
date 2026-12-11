@@ -72,6 +72,8 @@ pub struct Paths {
    /// success word out of their code.
    pub stand_in: PathBuf,
    /// What `sigscan <binary> events` printed for the Discord build to play.
+   /// A `.commands` file beside it, what `sigscan <binary> commands` printed,
+   /// limits the libdiscord commands that build answers.
    pub events:   PathBuf,
    /// The folder of built `<name>.wasm` plugins.
    pub plugins:  PathBuf,
@@ -149,6 +151,11 @@ impl Session {
       fs::write(store.join("cache.sqlite"), []).map_err(made)?;
 
       RECORDER.run_as(host).map_err(Error::Calls)?;
+      let commands = paths.events.with_extension("commands");
+      if commands.is_file() {
+         RECORDER.pin_commands(&String::from_utf8_lossy(&read(&commands)?));
+      }
+
       let start = |err: phoenix_runtime::Error| Error::Start(err.to_string());
       let image = phoenix_runtime::target().map_err(start)?;
       let registry = phoenix_runtime::hook_walked(&image, registry).map_err(start)?;

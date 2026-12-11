@@ -58,8 +58,9 @@ use phoenix_sigs::{
 };
 
 const USAGE: &str = "usage: sigscan <library.so | Discord.exe | Discord | PhoenixFatClient | \
-                     main.jsbundle> [check | events | strings <text> | refs <addr> [end] | dis \
-                     <addr> [count] | explain <addr> | ops <addr> [count] | source <path suffix>]";
+                     main.jsbundle> [check | events | commands | strings <text> | refs <addr> \
+                     [end] | dis <addr> [count] | explain <addr> | ops <addr> [count] | source \
+                     <path suffix>]";
 
 fn main() -> misstep::Result<()> {
    misstep::install_panic_hook();
@@ -91,6 +92,7 @@ fn main() -> misstep::Result<()> {
    match args.get(1).map(String::as_str) {
       None => dump(image, isa_of(image, parsed.machine())),
       Some("events") => events(image),
+      Some("commands") => commands(&Index::new(image, isa_of(image, parsed.machine()))),
       Some("check") => {
          let macho = matches!(parsed, BinaryFile::MachO(_));
          let family = if parsed.machine() == Machine::X86_64
@@ -660,6 +662,13 @@ fn ops(image: &Image<'_>, ix: &Index<'_>, at: usize, count: usize) {
 fn events(image: &Image<'_>) -> misstep::Result<()> {
    for (_, entry) in GatewayRegistry::locate(image)?.iter() {
       println!("{}", entry.name);
+   }
+   Ok(())
+}
+
+fn commands(ix: &Index<'_>) -> misstep::Result<()> {
+   for name in locate::commands::names(ix).map_err(misstep::Report::msg)? {
+      println!("{name}");
    }
    Ok(())
 }

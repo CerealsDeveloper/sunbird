@@ -84,6 +84,8 @@ struct State {
    host:     Host,
    /// The optional calls `host`'s client has.
    calls:    BTreeSet<String>,
+   /// The commands the Discord build played has, when its list was read.
+   commands: Option<BTreeSet<String>>,
    /// Menu rows by the menu they sit in, with their labels.
    actions:  Vec<(MenuTarget, String, u64)>,
    /// The status each scripted Discord request gets.
@@ -170,6 +172,7 @@ impl Recorder {
             kept:     BTreeSet::new(),
             host:     Host::Linux,
             calls:    BTreeSet::new(),
+            commands: None,
             actions:  Vec::new(),
             replies:  Vec::new(),
             requests: Vec::new(),
@@ -188,6 +191,13 @@ impl Recorder {
          state.calls = calls;
       });
       Ok(())
+   }
+
+   /// Refuses every command outside `names`, what `sigscan <binary> commands`
+   /// printed for the Discord build played.
+   pub fn pin_commands(&self, names: &str) {
+      let names = names.lines().map(str::to_owned).collect();
+      self.with(|state| state.commands = Some(names));
    }
 
    pub fn reply(&self, request: Api, status: u16) {
@@ -321,6 +331,19 @@ impl Platform for Recorder {
       if !self.asked("command", format!("command {request}")) {
          return Err(DiscordError::NoCommands);
       }
+      let known = self.with(|state| {
+         state
+            .commands
+            .as_ref()
+            .is_none_or(|names| names.contains(name))
+      });
+      if !known {
+         return Err(DiscordError::Command {
+            name:    name.to_owned(),
+            message: "this Discord build has no such command".to_owned(),
+         });
+      }
+
       let ok = self.with(|state| state.discord.command(request));
       ok.map(|ok| format!(r#"{{"ok":{ok}}}"#))
          .ok_or_else(|| {
