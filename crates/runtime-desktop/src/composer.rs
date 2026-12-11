@@ -321,7 +321,7 @@ pub mod buttons {
    /// The chat bar's icons sit 2.5rem apart, so they follow Discord's zoom:
    /// 1.25rem boxes with 1.25rem between ours, and less before the emoji
    /// button, whose element is wider than its icon.
-   const ICON_REMS: f32 = 1.25;
+   pub const ICON_REMS: f32 = 1.25;
    const GAP_REMS: f32 = 1.25;
    const EMOJI_GAP_REMS: f32 = 0.875;
    /// The bar puts less before the emoji button's wrapper than between its
