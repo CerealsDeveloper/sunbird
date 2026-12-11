@@ -293,12 +293,56 @@ pub mod buttons {
       };
       let _ = ORIG.set(orig);
       log::info!("composer buttons: hooked the button row @ {func:#x}");
+      let emoji =
+         crate::located::get("composer::composer_emoji", || composer::composer_emoji(ix, func));
+      match emoji {
+         Ok(Some(emoji)) => install_emoji(image, emoji),
+         Ok(None) => {},
+         Err(err) => log::warn!("composer buttons: {err}, plugin buttons stay off"),
+      }
       install_ids(image);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if ids_hooked() {
          super::input::install(image, ix);
       }
       install_tooltips(ix);
+   }
+
+   static ORIG_EMOJI: OnceLock<RenderFn> = OnceLock::new();
+
+   /// Hooks the emoji button's own render, where the bar names its wrapper
+   /// once the button is a component of its own.
+   fn install_emoji(image: &Image<'static>, func: usize) {
+      // SAFETY: runs from `prepare` before Discord's threads, and the emoji
+      // button's render has the bar's signature.
+      if let Some(orig) = unsafe {
+         crate::hook::<RenderFn>(
+            image,
+            func,
+            emoji_detour as *const () as usize,
+            "composer buttons: emoji button hook failed",
+         )
+      } {
+         let _ = ORIG_EMOJI.set(orig);
+         log::info!("composer buttons: hooked the emoji button @ {func:#x}");
+      }
+   }
+
+   unsafe extern "C" fn emoji_detour(
+      a0: usize,
+      a1: usize,
+      a2: usize,
+      a3: usize,
+      a4: usize,
+   ) -> RawAnyElement {
+      let orig = *ORIG_EMOJI
+         .get()
+         .expect("the detour only runs once ORIG_EMOJI is set");
+      let in_bar = IN_BAR.replace(true);
+      // SAFETY: forwards every argument to the render.
+      let out = unsafe { orig(a0, a1, a2, a3, a4) };
+      IN_BAR.set(in_bar);
+      out
    }
 
    type DivIdFn = unsafe extern "C" fn(*mut RawDiv, *mut RawDiv, *const u8, usize) -> *mut RawDiv;
