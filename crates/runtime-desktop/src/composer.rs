@@ -296,7 +296,7 @@ pub mod buttons {
       install_ids(image);
       #[cfg(any(x86_desktop, arm64_desktop))]
       if ids_hooked() {
-         super::input::install(ix);
+         super::input::install(image, ix);
       }
       install_tooltips(ix);
    }
@@ -375,11 +375,13 @@ pub mod buttons {
       let in_bar = IN_BAR.get();
       let in_panel = crate::user_panel::inside();
       #[cfg(any(x86_desktop, arm64_desktop))]
-      if in_bar && id == b"composer-field" {
+      let in_box = in_bar || super::input::in_field();
+      #[cfg(any(x86_desktop, arm64_desktop))]
+      if in_box && id == b"composer-field" {
          super::input::FIELD_DRAWN.set(true);
       }
       #[cfg(any(x86_desktop, target_os = "macos"))]
-      if in_bar && id == b"autocomplete-listbox" {
+      if in_box && id == b"autocomplete-listbox" {
          super::input::LIST_DRAWN.set(true);
       }
       if in_bar && id == ANCHOR {
@@ -669,7 +671,7 @@ pub mod buttons {
       super::ACTIVE_VIEW.set(previous_view);
       IN_BAR.set(in_bar);
       #[cfg(any(x86_desktop, arm64_desktop))]
-      if super::input::FIELD_DRAWN.replace(previous_field) {
+      if super::input::FIELD_DRAWN.replace(previous_field) && super::input::bar_draws_field() {
          // SAFETY: the render has released its child borrows. Its pane,
          // Window and Context stay live until this detour returns.
          unsafe { super::input::apply(a0, a1, a3, a4) };
