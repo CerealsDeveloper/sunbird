@@ -1079,8 +1079,11 @@ pub const LOCATORS: &[Locator] = &[
       name:     "scroll handle",
       families: DESKTOP,
       run:      |ix| {
-         if ix.isa == crate::index::Isa::Aarch64 {
-            Ok("arm64 not supported yet".to_owned())
+         // Only Linux draws a scrollbar on arm64.
+         if ix.isa == crate::index::Isa::Aarch64
+            && ix.image.format != phoenix_hook::image::Format::Elf
+         {
+            Ok("unused on this platform".to_owned())
          } else {
             scroll::scroll_handle(ix).map(|found| format!("{found:x?}"))
          }
@@ -1133,8 +1136,11 @@ pub const LOCATORS: &[Locator] = &[
       name:     "mouse move",
       families: DESKTOP,
       run:      |ix| {
-         if ix.isa == crate::index::Isa::Aarch64 {
-            Ok("arm64 not supported yet".to_owned())
+         // Only Linux reads the window from a move listener.
+         if ix.isa == crate::index::Isa::Aarch64
+            && ix.image.format != phoenix_hook::image::Format::Elf
+         {
+            Ok("unused on this platform".to_owned())
          } else {
             scroll::mouse_move(ix).map(|found| format!("{found:x?}"))
          }
