@@ -934,6 +934,11 @@ impl Drop for ActiveGuard {
    }
 }
 
+#[cfg(any(x86_desktop, target_os = "macos"))]
+pub fn is_open() -> bool {
+   MODAL_OPEN.load(Ordering::Acquire)
+}
+
 fn active_modal() -> ActiveGuard {
    ActiveGuard(ACTIVE_MODAL.lock().unwrap_or_else(PoisonError::into_inner))
 }

@@ -369,6 +369,8 @@ pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
 pub static SELECTABLE: Locator<Selectable> =
    Locator::new("selectable::selectable", |ix| selectable::selectable(ix));
+pub static SELECTION_COPY: Locator<usize> =
+   Locator::new("selectable::copy_selection", |ix| selectable::copy_selection(ix));
 pub static RAIL_LIST: Locator<List> = Locator::new("rail::list", |ix| rail::list(ix));
 pub static RAIL_ITEM: Locator<usize> = Locator::new("rail::item", |ix| rail::item(ix));
 pub static DISMISS_STACK: Locator<DismissStack> =
@@ -464,6 +466,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &AUTOCOMPLETE,
       &PENDING_COUNTS,
       &SELECTABLE,
+      &SELECTION_COPY,
       &RAIL_ITEM,
       &DISMISS_STACK,
       &CHANNEL_SIDEBAR,
