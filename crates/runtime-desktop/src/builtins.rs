@@ -2370,6 +2370,7 @@ mod tests {
          key_at:  0x10,
          shrug:   0,
          names:   Vec::new(),
+         copies:  Vec::new(),
       };
       let callee = Callee {
          func:    0,
