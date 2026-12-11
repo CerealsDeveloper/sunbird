@@ -49,6 +49,7 @@ members  = [
   "send-timestamps",
   "server-list-indicators",
   "session-notifier",
+  "show-me-your-name",
   "show-timeout-duration",
   "silent-message-toggle",
   "silent-typing",
