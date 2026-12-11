@@ -76,7 +76,8 @@ use plugin_harness::{
 
 const USAGE: &str = "usage: plugin-harness <libstand_in.so> <events> <plugins dir> <host> \
                      [plugin]\n       plugin-harness contract <command>\n       plugin-harness probe \
-                     <host:port> [read-state | read-all <read-all.wasm> | canary <canary.wasm>]";
+                     <host:port> [read-state | read-all <read-all.wasm> | canary <canary.wasm>]\n       \
+                     plugin-harness serve <host:port>\n       plugin-harness sign-in <data folder>";
 
 fn main() -> misstep::Result<ExitCode> {
    misstep::install_panic_hook();
@@ -92,6 +93,14 @@ fn main() -> misstep::Result<ExitCode> {
       },
       [probe, shell, canary, wasm] if probe == "probe" && canary == "canary" => {
          live(shell, &Probe::Canary(fs::read(wasm).with_context(|| wasm.clone())?))
+      },
+      [serve, address] if serve == "serve" => {
+         plugin_harness::serve(address).with_context(|| address.clone())?;
+         Ok(ExitCode::SUCCESS)
+      },
+      [account, data] if account == "sign-in" => {
+         plugin_harness::sign_in(Path::new(data)).with_context(|| data.clone())?;
+         Ok(ExitCode::SUCCESS)
       },
       [_, _, plugins, host] => every(&args, Path::new(plugins), host),
       [stand_in, events, plugins, host, name] => {

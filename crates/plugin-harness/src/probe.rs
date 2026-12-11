@@ -172,8 +172,8 @@ pub fn probe(shell: &str, token: &str) -> Result<Report, Error> {
       ))?)
    } else {
       report
-         .notes
-         .push("guild_mute_settings not checked, the account is in no server".to_owned());
+         .failures
+         .push("the account is in no server, so the client is signed out".to_owned());
       None
    };
    let unread = command(r#"{"type":"list_unread_channels"}"#)?;

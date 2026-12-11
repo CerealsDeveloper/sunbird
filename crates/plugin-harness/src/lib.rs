@@ -12,6 +12,7 @@ mod calls;
 mod discord;
 mod probe;
 mod recorder;
+mod server;
 mod session;
 
 pub use app::{
@@ -48,6 +49,10 @@ pub use probe::{
    read_state,
 };
 pub use recorder::Host;
+pub use server::{
+   serve,
+   sign_in,
+};
 pub use session::{
    Error,
    Paths,
