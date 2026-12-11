@@ -1092,7 +1092,7 @@ fn install_update(
    if !adds.is_empty() && !allow(&adds) {
       return Ok(Outcome::Declined(adds));
    }
-   let _guard = crate::initial_plugins::file_lock();
+   let guard = crate::initial_plugins::file_lock();
    if crate::reach(name).is_none() {
       return Err(format!("{name} was uninstalled"));
    }
@@ -1102,6 +1102,8 @@ fn install_update(
       Fetched::Wasm(bytes) => crate::save_wasm_locked(name, bytes),
    }
    .map_err(|err| err.to_string())?;
+   drop(guard);
+   crate::needs_restart(name);
    Ok(Outcome::Installed)
 }
 
