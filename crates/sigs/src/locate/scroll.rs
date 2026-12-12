@@ -331,13 +331,14 @@ fn located_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usiz
          },
       }
       // Read before the write below clears the destination, so a step that
-      // carries a value on still sets it.
+      // carries a value on still sets it, an address built on itself
+      // (`add x9, x9, #16`) included.
       let carried = match step.op {
          Op::Offset {
             reg,
             base: from,
             offset,
-         } if reg != from => bias.get(&from).map(|&at| (reg, at + offset)),
+         } => bias.get(&from).map(|&at| (reg, at + offset)),
          Op::Move { dst, src } => bias.get(&src).map(|&at| (dst, at)),
          Op::Load {
             reg,
@@ -541,6 +542,18 @@ fn handle_new(ix: &Index<'_>, offset: usize, point: usize, max_offset: usize) ->
             }
             if let Op::Call(_) = step.op {
                ones = 0;
+            }
+            // A plain `str q` or vector load is decoded by the index, so the
+            // words above are never handed one.
+            match step.op {
+               Op::VecStore {
+                  value,
+                  size: 16,
+                  ..
+               } => strong |= ones & 1 << value != 0,
+               Op::VecLoad { reg, .. } => ones &= !(1 << reg),
+               Op::VecLoadPair { regs, .. } => ones &= !(1 << regs[0] | 1 << regs[1]),
+               _ => {},
             }
             match step.op {
                Op::Store {
