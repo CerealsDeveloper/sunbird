@@ -592,6 +592,15 @@ pub enum PageEvent {
    Pressed(u32),
    Toggled(u32, bool),
    Typed(u32, String),
+   /// A range's pair in its own units, with the scale the drag was drawn on:
+   /// a platform holds a drag across the redraws it causes, so a plugin that
+   /// moved the ends under the hand gets no pair in the ends it replaced.
+   Dragged {
+      node:  u32,
+      low:   f32,
+      high:  f32,
+      scale: [u32; 3],
+   },
    Dismissed,
 }
 

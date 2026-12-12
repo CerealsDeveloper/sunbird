@@ -109,11 +109,16 @@ impl Scale {
       self.to_fraction(self.to_value(fraction))
    }
 
+   /// Its own numbers, compared rather than measured.
+   pub const fn bits(self) -> [u32; 3] {
+      [self.min.to_bits(), self.max.to_bits(), self.step.to_bits()]
+   }
+
    /// What a track drawn from this scale is, for [`Shape`] to tell it from
    /// another track in the same place.
    pub const fn shape(self, range: bool) -> Shape {
       Shape {
-         scale: [self.min.to_bits(), self.max.to_bits(), self.step.to_bits()],
+         scale: self.bits(),
          range,
       }
    }
@@ -196,6 +201,8 @@ struct Slide {
    sent: (f32, f32),
    /// When the button came up, after which the value holds for [`SETTLE`].
    done: Option<Instant>,
+   /// Whether the last frame drew the track this holds.
+   drawn: bool,
 }
 
 static GRABS: Mutex<Vec<Grab>> = Mutex::new(Vec::new());
@@ -255,6 +262,7 @@ pub fn start(index: usize) {
       at,
       sent: at,
       done: None,
+      drawn: true,
    });
    // A press on a thumb reached the card under it as well, which would drag
    // the whole floating panel along with the thumb.
@@ -299,6 +307,7 @@ pub fn jump(index: usize) {
       // With no pointer to follow there is nothing to drag, so the press is
       // the whole of it and the value only holds for the settle.
       done: pointer.is_none().then(Instant::now),
+      drawn: true,
    });
    if at != was {
       crate::modal::page_work(move || report(at.0, at.1));
@@ -317,16 +326,18 @@ pub fn jump(index: usize) {
 /// plugin's own values.
 pub fn live(page: u64, section: usize, node: u32, shape: Shape) -> Option<(f32, f32)> {
    let mut held = slide();
-   let here = held.as_ref().filter(|slide| {
+   let slide = held.as_mut().filter(|slide| {
       slide.grab.page == page && slide.grab.section == section && slide.grab.node == node
-   });
-   let (held_shape, at, done) = here.map(|slide| (slide.grab.shape, slide.at, slide.done))?;
-   if held_shape != shape {
+   })?;
+   if slide.grab.shape != shape {
       // Another track in this place: the hand holds a thumb that is gone, so
       // the drag ends instead of drawing its pair into a track without it.
       *held = None;
       return None;
    }
+   // Drawn again, so `step` keeps it for another frame.
+   slide.drawn = true;
+   let (at, done) = (slide.at, slide.done);
    drop(held);
    done.is_none_or(|done| done.elapsed() < SETTLE).then_some(at)
 }
@@ -396,6 +407,14 @@ pub fn step() -> bool {
       }
       return false;
    }
+   // The section this drag holds is gone: a page draws every section it has,
+   // so a frame that drew no track for it dropped the one the hand was on,
+   // and the drag would otherwise report to whatever takes that place.
+   if !live.drawn {
+      *guard = None;
+      return false;
+   }
+   live.drawn = false;
    // A pointer that answers nothing finishes the drag on the value the thumb
    // last held: on Linux the reader goes quiet while the pointer is outside
    // Discord's window, and a system with no reader never starts a drag. The

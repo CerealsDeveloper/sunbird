@@ -4470,7 +4470,12 @@ impl Tree<'_> {
             let key = node.key;
             let on_slide: crate::slider::OnSlide = Arc::new(move |low, high| {
                let (low, high) = (scale.to_value(low), scale.to_value(high));
-               on_event(PageEvent::Typed(key, format!("{low},{high}")));
+               on_event(PageEvent::Dragged {
+                  node: key,
+                  low,
+                  high,
+                  scale: scale.bits(),
+               });
             });
             slider_row(&SliderRow {
                page:     self.page,

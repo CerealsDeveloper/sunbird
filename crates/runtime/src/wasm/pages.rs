@@ -587,9 +587,10 @@ pub fn event(id: u64, event: PageEvent) {
          return;
       };
       let node = match &event {
-         PageEvent::Pressed(key) | PageEvent::Toggled(key, _) | PageEvent::Typed(key, _) => {
-            page.keys.get(key).and_then(Weak::upgrade)
-         },
+         PageEvent::Pressed(key)
+         | PageEvent::Toggled(key, _)
+         | PageEvent::Typed(key, _)
+         | PageEvent::Dragged { node: key, .. } => page.keys.get(key).and_then(Weak::upgrade),
          PageEvent::Dismissed => Some(Arc::clone(&page.root)),
       };
       let session = page.session.clone();
@@ -619,6 +620,22 @@ pub fn event(id: u64, event: PageEvent) {
          UiEvent::Toggled(on)
       },
       PageEvent::Typed(_, text) => {
+         data.typed = Some(text.clone());
+         UiEvent::Input(text)
+      },
+      PageEvent::Dragged {
+         low, high, scale, ..
+      } => {
+         let Made::Range(range) = &data.made else {
+            return;
+         };
+         // Dropped rather than clamped into the range drawn now: the pair is
+         // in a scale this node no longer has, and the plugin that replaced
+         // it hears nothing of the drag on the one it took away.
+         if scale != [range.min.to_bits(), range.max.to_bits(), range.step.to_bits()] {
+            return;
+         }
+         let text = format!("{low},{high}");
          data.typed = Some(text.clone());
          UiEvent::Input(text)
       },
