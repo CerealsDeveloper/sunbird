@@ -64,10 +64,15 @@ pub(crate) enum Made {
 }
 
 impl Made {
-   /// Whether the user picks in it, which only shows once the page draws
-   /// again.
+   /// Whether what the user did in it is drawn from the node rather than
+   /// held by the platform, which only shows once the page draws again. A
+   /// range is one: the pair its drag landed on is drawn until the plugin
+   /// replaces it, and a platform keeps the drag for a moment only.
    const fn picks(&self) -> bool {
-      matches!(self, Self::Select(_) | Self::Segmented(_) | Self::Radio(_))
+      matches!(
+         self,
+         Self::Select(_) | Self::Segmented(_) | Self::Radio(_) | Self::Range(_)
+      )
    }
 }
 
