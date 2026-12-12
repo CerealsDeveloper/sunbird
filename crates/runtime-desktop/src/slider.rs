@@ -81,21 +81,25 @@ impl Scale {
       ((value - self.min) / self.span()).clamp(0.0, 1.0)
    }
 
+   #[expect(
+      clippy::cast_possible_truncation,
+      reason = "clamped between two f32 bounds, which the narrowing cannot round past"
+   )]
    pub fn to_value(self, fraction: f32) -> f32 {
-      let (low, high) = (self.min.min(self.max), self.max.max(self.min));
-      // Clamped before it is reported, not only after a step: a span that
-      // rounds up to the whole float range overflows at the top of the
-      // track, and an infinity reaches a plugin's handler as its value.
-      let value = fraction
-         .clamp(0.0, 1.0)
-         .mul_add(self.span(), self.min)
-         .clamp(low, high);
-      if self.step > 0.0 {
-         let steps = ((value - self.min) / self.step).round();
-         steps.mul_add(self.step, self.min).clamp(low, high)
+      // In f64, and clamped before it is reported: no f32 holds a span of
+      // 16777217, so in f32 the top of such a track reports the value beside
+      // its bound, and a span of the whole float range overflows to infinity.
+      let (min, max) = (f64::from(self.min), f64::from(self.max));
+      let (low, high) = (min.min(max), max.max(min));
+      let span = if max - min == 0.0 { 1.0 } else { max - min };
+      let value = f64::mul_add(f64::from(fraction.clamp(0.0, 1.0)), span, min);
+      let value = if self.step > 0.0 {
+         let step = f64::from(self.step);
+         f64::mul_add(((value - min) / step).round(), step, min)
       } else {
          value
-      }
+      };
+      value.clamp(low, high) as f32
    }
 
    /// Where a thumb dragged to `fraction` is drawn: the value the track
@@ -103,6 +107,26 @@ impl Scale {
    pub fn snapped(self, fraction: f32) -> f32 {
       self.to_fraction(self.to_value(fraction))
    }
+
+   /// What a track drawn from this scale is, for [`Shape`] to tell it from
+   /// another track in the same place.
+   pub const fn shape(self, range: bool) -> Shape {
+      Shape {
+         scale: [self.min.to_bits(), self.max.to_bits(), self.step.to_bits()],
+         range,
+      }
+   }
+}
+
+/// Which track a drag holds, past the place it sits in: the same scale and
+/// thumb count is the same control, anything else is another control in that
+/// place. A scale is only compared here, so it is kept as its own bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Shape {
+   /// `min`, `max` and `step`.
+   pub scale: [u32; 3],
+   /// Two thumbs rather than one.
+   pub range: bool,
 }
 
 #[cfg(test)]
@@ -121,6 +145,10 @@ mod tests {
       assert_eq!(wide.to_value(0.0), f32::from_bits(0x73c0_0000));
       let stepped = Scale::checked(0.0, 100.0, 10.0).unwrap();
       assert_eq!((stepped.to_value(0.0), stepped.to_value(1.0)), (0.0, 100.0));
+      // A span of 16777217, which no f32 holds: in f32 the top of this track
+      // rounds down a whole step and reports the value beside the bound.
+      let lost = Scale::checked(-16_777_216.0, 1.0, 1.0).unwrap();
+      assert_eq!((lost.to_value(0.0), lost.to_value(1.0)), (-16_777_216.0, 1.0));
    }
 }
 
@@ -133,7 +161,9 @@ pub struct Grab {
    /// section however many tracks it holds. Zero for a section of its own.
    pub node:     u32,
    pub thumb:    Thumb,
-   pub range:    bool,
+   /// Which track it was pressed on, so a redraw that puts another one in
+   /// this place neither draws from this drag nor hears it.
+   pub shape:    Shape,
    /// How many pixels the track spans, so pointer travel maps to 0 to 1.
    pub span:     f32,
    pub snap:     Snap,
@@ -244,7 +274,7 @@ pub fn jump(index: usize) {
    drop(grabs);
    // Both ends of a range would answer a press on the track with no way to
    // say which one the hand meant, so only a plain track jumps.
-   let Some(grab) = found.filter(|grab| !grab.range) else {
+   let Some(grab) = found.filter(|grab| !grab.shape.range) else {
       return;
    };
    let fraction = click.fraction.clamp(0.0, 1.0);
@@ -268,6 +298,9 @@ pub fn jump(index: usize) {
    if at != was {
       crate::modal::page_work(move || report(at.0, at.1));
    }
+   if pointer.is_none() {
+      repaint_after_settle();
+   }
    // A press on the track reached the card under it as well, which would
    // drag the whole floating panel along with the thumb.
    crate::floating_panels::cancel_drag();
@@ -277,19 +310,20 @@ pub fn jump(index: usize) {
 /// What the track at `page`, `section` and `node` is drawn with while a hand
 /// holds one of its thumbs, or just after letting go, in place of the
 /// plugin's own values.
-pub fn live(page: u64, section: usize, node: u32) -> Option<(f32, f32)> {
-   let held = slide();
-   let found = held
-      .as_ref()
-      .filter(|slide| {
-         slide.grab.page == page
-            && slide.grab.section == section
-            && slide.grab.node == node
-            && slide.done.is_none_or(|done| done.elapsed() < SETTLE)
-      })
-      .map(|slide| slide.at);
+pub fn live(page: u64, section: usize, node: u32, shape: Shape) -> Option<(f32, f32)> {
+   let mut held = slide();
+   let here = held.as_ref().filter(|slide| {
+      slide.grab.page == page && slide.grab.section == section && slide.grab.node == node
+   });
+   let (held_shape, at, done) = here.map(|slide| (slide.grab.shape, slide.at, slide.done))?;
+   if held_shape != shape {
+      // Another track in this place: the hand holds a thumb that is gone, so
+      // the drag ends instead of drawing its pair into a track without it.
+      *held = None;
+      return None;
+   }
    drop(held);
-   found
+   done.is_none_or(|done| done.elapsed() < SETTLE).then_some(at)
 }
 
 /// Whether a thumb is being dragged right now, which a floating panel asks
@@ -299,6 +333,19 @@ pub fn sliding() -> bool {
    let found = held.as_ref().is_some_and(|slide| slide.done.is_none());
    drop(held);
    found
+}
+
+/// Asks for one more frame once the value a released thumb keeps has expired:
+/// the release frame is the last one the drag asks for, so a page whose plugin
+/// ignored the drop would keep that thumb until something else repainted it.
+fn repaint_after_settle() {
+   let _ = std::thread::Builder::new()
+      .name("sunbird-slider-settle".to_owned())
+      .spawn(|| {
+         // Past the deadline, so the frame is drawn from the page's own values.
+         std::thread::sleep(SETTLE + Duration::from_millis(32));
+         crate::modal::refresh_overlays();
+      });
 }
 
 /// Advances a drag from the pointer and reports whether one is still live, so
@@ -327,11 +374,12 @@ pub fn step() -> bool {
       live.sent = at;
       drop(guard);
       crate::modal::page_work(move || report(at.0, at.1));
+      repaint_after_settle();
       return false;
    };
    let moved = (pointer.x - live.from) / live.grab.span.max(1.0);
    let value = |start: f32| (live.grab.snap)((start + moved).clamp(0.0, 1.0));
-   let at = match (live.grab.thumb, live.grab.range) {
+   let at = match (live.grab.thumb, live.grab.shape.range) {
       (Thumb::Low, false) => (value(live.grab.low), value(live.grab.low)),
       // The ends hold each other apart rather than crossing, since the
       // readout beside them reads low to high.
@@ -351,6 +399,9 @@ pub fn step() -> bool {
       let (report, at) = (Arc::clone(&live.grab.on_slide), live.at);
       drop(guard);
       crate::modal::page_work(move || report(at.0, at.1));
+   }
+   if up {
+      repaint_after_settle();
    }
    !up
 }

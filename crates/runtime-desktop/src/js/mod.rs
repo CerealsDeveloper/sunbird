@@ -59,12 +59,15 @@ pub struct PanelHandlers<'js> {
 /// a section's place while its drag or its keystroke is still in flight.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlKind {
-   /// One thumb, whose handler takes the value twice.
-   Slider,
+   /// One thumb, whose handler takes the value twice, and the track it was
+   /// drawn on.
+   Slider(crate::slider::Shape),
    /// Two thumbs, kept apart from a slider's so a redraw that puts one in
    /// the other's place cannot hand its drag to the wrong handler, which the
-   /// pair they both report would have fitted.
-   Range,
+   /// pair they both report would have fitted. The track comes with it, so a
+   /// drag of another scale's range in this place cannot hand its own
+   /// numbers to this one either.
+   Range(crate::slider::Shape),
    Toggle,
    Text,
    Pick,

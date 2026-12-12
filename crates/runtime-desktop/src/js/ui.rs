@@ -1170,11 +1170,11 @@ fn invoke_page_button(button_id: u64, text: Option<String>) {
 
 /// What a section reported, by the place it sits in its page.
 enum Control {
-   /// A slider drag. Its handler takes the one value twice, so it can ignore
-   /// the second argument.
-   Slide(f32, f32),
+   /// A slider drag: the one value twice, so a handler can ignore the second
+   /// argument, and the track it was dragged on.
+   Slide(f32, f32, crate::slider::Shape),
    /// A range drag, as the pair its ends landed on.
-   Ranged(f32, f32),
+   Ranged(f32, f32, crate::slider::Shape),
    Toggled(bool),
    Typed(String),
    /// The `value` of the option picked in a select.
@@ -1184,8 +1184,8 @@ enum Control {
 impl Control {
    const fn kind(&self) -> ControlKind {
       match self {
-         Self::Slide(..) => ControlKind::Slider,
-         Self::Ranged(..) => ControlKind::Range,
+         Self::Slide(.., shape) => ControlKind::Slider(*shape),
+         Self::Ranged(.., shape) => ControlKind::Range(*shape),
          Self::Toggled(_) => ControlKind::Toggle,
          Self::Typed(_) => ControlKind::Text,
          Self::Picked(_) => ControlKind::Pick,
@@ -1202,15 +1202,15 @@ fn invoke_page_control(owner: u64, section: usize, control: Control) {
       let Some((plugin, handler)) = ctx.userdata::<Desktop<'_>>().and_then(|registry| {
          let map = registry.page_controls.borrow();
          let (plugin, kind, func) = map.get(&(owner, section))?;
-         // A redraw can put another kind of section in this place while a
-         // drag or a keystroke is in flight, and its handler takes other
-         // arguments, so the report is dropped rather than misread.
+         // A redraw can put another section in this place while a drag or a
+         // keystroke is in flight: another kind takes other arguments, another
+         // scale other numbers, so the report is dropped rather than misread.
          (*kind == control.kind()).then(|| (plugin.clone(), func.clone()))
       }) else {
          return;
       };
       let called = match control {
-         Control::Slide(low, high) | Control::Ranged(low, high) => {
+         Control::Slide(low, high, _) | Control::Ranged(low, high, _) => {
             handler.call::<_, Value<'_>>((low, high))
          },
          Control::Toggled(on) => handler.call::<_, Value<'_>>((on,)),
@@ -1640,6 +1640,10 @@ fn page_sections<'js>(
                   Some("discord") => TrackAccent::Discord,
                   _ => TrackAccent::Theme,
                };
+               // Which track this is, carried by what it draws and what it
+               // reports, so a redraw that replaces it neither draws from
+               // its drag nor hears it.
+               let shape = scale.shape(kind == "range");
                if kind == "slider" {
                   let value = sec.get::<_, Option<f32>>("value")?.unwrap_or(scale.min);
                   if !value.is_finite() {
@@ -1651,10 +1655,11 @@ fn page_sections<'js>(
                      readout,
                      value:    scale.to_fraction(value),
                      accent,
+                     shape,
                      snap,
                      on_slide: Arc::new(move |low, _| {
                         let low = scale.to_value(low);
-                        invoke_page_control(owner, at, Control::Slide(low, low));
+                        invoke_page_control(owner, at, Control::Slide(low, low, shape));
                      }),
                   });
                } else {
@@ -1677,10 +1682,11 @@ fn page_sections<'js>(
                      low:      scale.to_fraction(low),
                      high:     scale.to_fraction(high),
                      accent,
+                     shape,
                      snap,
                      on_slide: Arc::new(move |low, high| {
                         let (low, high) = (scale.to_value(low), scale.to_value(high));
-                        invoke_page_control(owner, at, Control::Ranged(low, high));
+                        invoke_page_control(owner, at, Control::Ranged(low, high, shape));
                      }),
                   });
                }
@@ -1689,9 +1695,9 @@ fn page_sections<'js>(
                // reports against the same key.
                if let Some(func) = on_slide {
                   let track = if kind == "slider" {
-                     ControlKind::Slider
+                     ControlKind::Slider(shape)
                   } else {
-                     ControlKind::Range
+                     ControlKind::Range(shape)
                   };
                   new_controls.push((at, track, func));
                }

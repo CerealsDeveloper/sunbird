@@ -246,6 +246,9 @@ pub enum ModalSection {
       /// Which colour its filled part and thumb take, since Sunbird draws
       /// this track rather than taking one of Discord's components.
       accent:   TrackAccent,
+      /// The track this is, so a drag of the one it replaced is neither
+      /// drawn into it nor reported to its handler.
+      shape:    crate::slider::Shape,
       snap:     crate::slider::Snap,
       on_slide: crate::slider::OnSlide,
    },
@@ -257,6 +260,8 @@ pub enum ModalSection {
       low:      f32,
       high:     f32,
       accent:   TrackAccent,
+      /// As a slider's, which this is told from by [`crate::slider::Shape`].
+      shape:    crate::slider::Shape,
       snap:     crate::slider::Snap,
       on_slide: crate::slider::OnSlide,
    },
@@ -3898,6 +3903,7 @@ fn build_page_body(
             readout,
             value,
             accent,
+            shape,
             snap,
             on_slide,
          } => {
@@ -3910,8 +3916,8 @@ fn build_page_body(
                low: *value,
                high: *value,
                accent: *accent,
+               shape: *shape,
                snap,
-               range: false,
                width: width.within(frame.max_width),
                on_slide,
             })?;
@@ -3923,6 +3929,7 @@ fn build_page_body(
             low,
             high,
             accent,
+            shape,
             snap,
             on_slide,
          } => {
@@ -3935,8 +3942,8 @@ fn build_page_body(
                low: *low,
                high: *high,
                accent: *accent,
+               shape: *shape,
                snap,
-               range: true,
                width: width.within(frame.max_width),
                on_slide,
             })?;
@@ -4474,8 +4481,8 @@ impl Tree<'_> {
                low:      scale.to_fraction(*low),
                high:     scale.to_fraction(*high),
                accent:   *accent,
+               shape:    scale.shape(true),
                snap:     &snap,
-               range:    true,
                // How wide a node is drawn is its parent's business, and a
                // row that shrinks to its content leaves a stretched track
                // spanning nothing, so the track takes the body's width in
@@ -4927,8 +4934,9 @@ struct SliderRow<'a> {
    low:      f32,
    high:     f32,
    accent:   TrackAccent,
+   /// Which track this is, which also says whether it has a second thumb.
+   shape:    crate::slider::Shape,
    snap:     &'a crate::slider::Snap,
-   range:    bool,
    width:    BodyWidth,
    on_slide: &'a crate::slider::OnSlide,
 }
@@ -4975,8 +4983,8 @@ fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
       TrackAccent::Theme => pal.accent,
       TrackAccent::Discord => crate::mana_theme::DISCORD_BRAND,
    };
-   let (low, high) =
-      crate::slider::live(row.page, row.section, row.node).unwrap_or((row.low, row.high));
+   let (low, high) = crate::slider::live(row.page, row.section, row.node, row.shape)
+      .unwrap_or((row.low, row.high));
    let (low, high) = (low.clamp(0.0, 1.0), high.clamp(0.0, 1.0));
    let mut block = gpui::v_stack(6.0)?;
    gpui::style_div(&mut block, |s| s.length(s.at.size[0], W_FULL));
@@ -5025,17 +5033,17 @@ fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
       s.length(s.at.inset[3], gpui_px(THUMB_PX / 2.0));
       s.length(s.at.size[1], gpui_px(THUMB_PX));
    });
-   let (start, span) = if row.range { (low, high - low) } else { (0.0, low) };
+   let (start, span) = if row.shape.range { (low, high - low) } else { (0.0, low) };
    lane = gpui::push_div(lane, rail(0.0, 1.0, false, &pal, fill)?);
    lane = gpui::push_div(lane, rail(start, span, true, &pal, fill)?);
    let (low_thumb, grab) = thumb(row, crate::slider::Thumb::Low, (low, high), &pal, fill)?;
    // Under the thumb, so the thumb's own press is dispatched first and this
    // one only ever answers the track beside it.
-   if !row.range {
+   if !row.shape.range {
       lane = click_slices(lane, grab, lane_px(row.width));
    }
    lane = gpui::push_div(lane, low_thumb);
-   if row.range {
+   if row.shape.range {
       let (high_thumb, _) = thumb(row, crate::slider::Thumb::High, (low, high), &pal, fill)?;
       lane = gpui::push_div(lane, high_thumb);
    }
@@ -5099,7 +5107,7 @@ fn thumb(
       section:  row.section,
       node:     row.node,
       thumb:    which,
-      range:    row.range,
+      shape:    row.shape,
       span:     lane_px(row.width),
       snap:     Arc::clone(row.snap),
       low,
