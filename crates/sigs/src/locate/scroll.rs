@@ -330,49 +330,56 @@ fn located_writes(ix: &Index<'_>, steps: &[Step], base: Reg) -> Vec<(isize, usiz
             half = None;
          },
       }
-      match step.op {
+      // Read before the write below clears the destination, so a step that
+      // carries a value on still sets it.
+      let carried = match step.op {
          Op::Offset {
             reg,
             base: from,
             offset,
-         } if reg != from => {
-            if let Some(&at) = bias.get(&from) {
-               bias.insert(reg, at + offset);
-            }
-         },
-         Op::Move { dst, src } => {
-            if let Some(&at) = bias.get(&src) {
-               bias.insert(dst, at);
-            }
-         },
-         Op::Store {
-            value: Value::Reg(value),
-            base: slot,
-            offset,
-            size: 8,
-         } if slot == ix.isa.sp() => {
-            if let Some(&at) = bias.get(&value) {
-               spills.insert((slot, offset), at);
-            }
-         },
+         } if reg != from => bias.get(&from).map(|&at| (reg, at + offset)),
+         Op::Move { dst, src } => bias.get(&src).map(|&at| (dst, at)),
          Op::Load {
             reg,
             base: slot,
             offset,
             size: 8,
-         } => {
-            if let Some(&at) = spills.get(&(slot, offset)) {
-               bias.insert(reg, at);
-            }
-         },
-         _ => {},
+         } => spills.get(&(slot, offset)).map(|&at| (reg, at)),
+         _ => None,
+      };
+      if let Op::Store {
+         value: Value::Reg(value),
+         base: slot,
+         offset,
+         size: 8,
+      } = step.op
+         && slot == ix.isa.sp()
+         && let Some(&at) = bias.get(&value)
+      {
+         spills.insert((slot, offset), at);
       }
       // arm64 pre- and post-index loads move their base.
-      if let Some((reg, by)) = step.writeback.or_else(|| indexed(ix, step))
-         && let Some(at) = bias.get_mut(&reg)
-      {
-         *at += by;
-      }
+      let indexed = step
+         .writeback
+         .or_else(|| indexed(ix, step))
+         .and_then(|(reg, by)| bias.get(&reg).map(|&at| (reg, at + by)));
+      // A move or an address that names a register and reads something this
+      // walk does not track loses what that register held: `mov x9, x20;
+      // mov x9, x1` would otherwise leave x9 reading as an offset from
+      // `base`, and a store through it as a write to the field there. A load
+      // does not clear its register, since the address is spilled and
+      // reloaded through slots this walk cannot always follow and 2498's
+      // `clamp_scroll_position` stops matching when a reload drops it. The
+      // walk is in address order over branches that never run together, so
+      // nothing else drops a register either, a call's clobbers included.
+      let written = match step.op {
+         Op::Offset { reg, .. } => 1 << reg,
+         Op::Move { dst, .. } => 1 << dst,
+         _ => 0_u32,
+      };
+      bias.retain(|reg, _| written & 1 << *reg == 0);
+      bias.extend(carried);
+      bias.extend(indexed);
    }
    writes
 }
