@@ -307,8 +307,9 @@ pub(super) fn accesses(ix: &Index<'_>, step: &Step) -> Vec<Access> {
 }
 
 /// [`accesses`] for arm64. A pair is two accesses, one per register, the way
-/// x86 reads the same fields, and the SIMD loads and stores [`Op`] leaves as
-/// `Other` (`ldr q`, `ldur s`, `ldp s`) are read from their encoding.
+/// x86 reads the same fields, SIMD loads and stores count as the accesses
+/// they are, and the forms [`Op`] leaves as `Other` are read from their
+/// encoding.
 #[expect(clippy::cast_possible_wrap, reason = "displacements are bounded by the encoding")]
 fn arm64_accesses(ix: &Index<'_>, step: &Step) -> Vec<Access> {
    let one = |base, offset, size, write| {
@@ -333,16 +334,32 @@ fn arm64_accesses(ix: &Index<'_>, step: &Step) -> Vec<Access> {
          .collect()
    };
    match step.op {
+      // A SIMD load or store counts as the access it is: the index decodes
+      // the ordinary ones itself, so they never reach `Other`, and dropping
+      // them lost the `ldr q` and `ldp d` field reads a scroll locator
+      // follows on arm64.
       Op::Load {
+         base, offset, size, ..
+      }
+      | Op::VecLoad {
          base, offset, size, ..
       } => return one(base, offset, usize::from(size), false),
       Op::Store {
          base, offset, size, ..
+      }
+      | Op::VecStore {
+         base, offset, size, ..
       } => return one(base, offset, usize::from(size), true),
       Op::LoadPair {
          base, offset, size, ..
+      }
+      | Op::VecLoadPair {
+         base, offset, size, ..
       } => return pair(base, offset, usize::from(size), false),
       Op::StorePair {
+         base, offset, size, ..
+      }
+      | Op::VecStorePair {
          base, offset, size, ..
       } => return pair(base, offset, usize::from(size), true),
       Op::Other => {},
