@@ -12,6 +12,7 @@ use std::{
       Mutex,
       MutexGuard,
       PoisonError,
+      mpsc,
    },
    time::{
       Duration,
@@ -343,13 +344,41 @@ pub fn sliding() -> bool {
 /// the release frame is the last one the drag asks for, so a page whose plugin
 /// ignored the drop would keep that thumb until something else repainted it.
 fn repaint_after_settle() {
-   let _ = std::thread::Builder::new()
+   static WAKE: Mutex<Option<mpsc::Sender<Instant>>> = Mutex::new(None);
+
+   // Past the deadline, so the frame is drawn from the page's own values.
+   let deadline = Instant::now() + SETTLE + Duration::from_millis(32);
+   let mut wake = WAKE.lock().unwrap_or_else(PoisonError::into_inner);
+   // One worker, holding the newest drag's deadline: the older ones have
+   // nothing left to draw by the time they expire.
+   if let Some(sender) = wake.as_ref()
+      && sender.send(deadline).is_ok()
+   {
+      return;
+   }
+   let (sender, deadlines) = mpsc::channel::<Instant>();
+   let started = std::thread::Builder::new()
       .name("sunbird-slider-settle".to_owned())
-      .spawn(|| {
-         // Past the deadline, so the frame is drawn from the page's own values.
-         std::thread::sleep(SETTLE + Duration::from_millis(32));
-         crate::modal::refresh_overlays();
+      .spawn(move || {
+         let mut at = deadline;
+         loop {
+            match deadlines.recv_timeout(at.saturating_duration_since(Instant::now())) {
+               Ok(next) => at = at.max(next),
+               Err(mpsc::RecvTimeoutError::Timeout) => {
+                  crate::modal::refresh_overlays();
+                  let Ok(next) = deadlines.recv() else { return };
+                  at = next;
+               },
+               Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            }
+         }
       });
+   *wake = started.is_ok().then_some(sender);
+   if started.is_err() {
+      // Nothing else asks for that frame, so the thumb keeps the value it was
+      // dropped at until the page is repainted for another reason.
+      log::warn!("slider settle worker did not start");
+   }
 }
 
 /// Advances a drag from the pointer and reports whether one is still live, so
