@@ -1249,19 +1249,24 @@ fn forget_page_callbacks(page_id: u64) {
    let Some(engine) = phoenix_runtime::engine() else {
       return;
    };
-   engine.with(|ctx| {
-      let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
-         return;
-      };
-      registry
-         .page_buttons
-         .borrow_mut()
-         .retain(|_, (pid, ..)| *pid != page_id);
-      registry
-         .page_controls
-         .borrow_mut()
-         .retain(|(pid, _), _| *pid != page_id);
-   });
+   engine.with(|ctx| drop_page_callbacks(&ctx, page_id));
+}
+
+/// The same for a caller already inside a plugin's call: the engine is one
+/// lock, held by this thread, so taking it again would hang the call and
+/// every plugin callback behind it.
+fn drop_page_callbacks(ctx: &Ctx<'_>, page_id: u64) {
+   let Some(registry) = ctx.userdata::<Desktop<'_>>() else {
+      return;
+   };
+   registry
+      .page_buttons
+      .borrow_mut()
+      .retain(|_, (pid, ..)| *pid != page_id);
+   registry
+      .page_controls
+      .borrow_mut()
+      .retain(|(pid, _), _| *pid != page_id);
 }
 
 /// Runs what the header item at `at` of panel `owner` presses, for the row
@@ -1713,16 +1718,41 @@ fn page_sections<'js>(
    Ok(sections)
 }
 
-/// Reads the options a panel's chrome is made of, leaving out what the
-/// object does not name as `was` had it.
+/// The chrome options an object named, each one it left out still open, so a
+/// caller can fill those in from the panel after a plugin's getters have run.
+struct AskedChrome {
+   drag_anywhere: Option<bool>,
+   minimizable:   Option<bool>,
+   closable:      Option<bool>,
+   max_height:    Option<crate::floating_panels::Height>,
+   width:         Option<crate::floating_panels::Width>,
+   min_width:     Option<f32>,
+   max_width:     Option<f32>,
+}
+
+impl AskedChrome {
+   /// What the panel draws with: every option this asked for, `was` for the
+   /// rest.
+   fn merge(self, was: crate::floating_panels::Chrome) -> crate::floating_panels::Chrome {
+      crate::floating_panels::Chrome {
+         drag_anywhere: self.drag_anywhere.unwrap_or(was.drag_anywhere),
+         minimizable:   self.minimizable.unwrap_or(was.minimizable),
+         closable:      self.closable.unwrap_or(was.closable),
+         max_height:    self.max_height.unwrap_or(was.max_height),
+         width:         self.width.unwrap_or(was.width),
+         min_width:     self.min_width.or(was.min_width),
+         max_width:     self.max_width.or(was.max_width),
+      }
+   }
+}
+
+/// Reads the chrome options an object names, leaving the rest to
+/// `AskedChrome::merge`.
 #[expect(
    clippy::cast_possible_truncation,
    reason = "sizes in pixels, which GPUI takes as f32"
 )]
-fn panel_chrome(
-   options: &Object<'_>,
-   was: crate::floating_panels::Chrome,
-) -> rquickjs::Result<crate::floating_panels::Chrome> {
+fn asked_chrome(options: &Object<'_>) -> rquickjs::Result<AskedChrome> {
    let drag = options.get::<_, Option<String>>("drag")?;
    // The one string either size takes, so a typo is read as the number it
    // is not and leaves the panel as it was.
@@ -1740,26 +1770,31 @@ fn panel_chrome(
          .map(|px| crate::floating_panels::Width::Fixed(px as f32)),
       None => None,
    };
-   Ok(crate::floating_panels::Chrome {
-      drag_anywhere: drag.map_or(was.drag_anywhere, |drag| drag == "panel"),
-      minimizable:   options
-         .get::<_, Option<bool>>("minimizable")?
-         .unwrap_or(was.minimizable),
-      closable:      options
-         .get::<_, Option<bool>>("closable")?
-         .unwrap_or(was.closable),
+   Ok(AskedChrome {
+      drag_anywhere: drag.map(|drag| drag == "panel"),
+      minimizable:   options.get::<_, Option<bool>>("minimizable")?,
+      closable:      options.get::<_, Option<bool>>("closable")?,
       max_height:    match options.get::<_, Option<Value<'_>>>("maxHeight")? {
          // "fit" is as tall as its sections, a number is that many pixels.
-         Some(height) if fits(&height)? => crate::floating_panels::Height::Fit,
-         Some(height) => height.as_number().map_or(was.max_height, |px| {
-            crate::floating_panels::Height::Fixed(px as f32)
-         }),
-         None => was.max_height,
+         Some(height) if fits(&height)? => Some(crate::floating_panels::Height::Fit),
+         Some(height) => height
+            .as_number()
+            .map(|px| crate::floating_panels::Height::Fixed(px as f32)),
+         None => None,
       },
-      width:         width.unwrap_or(was.width),
-      min_width:     options.get::<_, Option<f32>>("minWidth")?.or(was.min_width),
-      max_width:     options.get::<_, Option<f32>>("maxWidth")?.or(was.max_width),
+      width,
+      min_width:     options.get::<_, Option<f32>>("minWidth")?,
+      max_width:     options.get::<_, Option<f32>>("maxWidth")?,
    })
+}
+
+/// Reads the options a panel's chrome is made of, leaving out what the
+/// object does not name as `was` had it.
+fn panel_chrome(
+   options: &Object<'_>,
+   was: crate::floating_panels::Chrome,
+) -> rquickjs::Result<crate::floating_panels::Chrome> {
+   Ok(asked_chrome(options)?.merge(was))
 }
 
 /// What a panel opens with before its options are read.
@@ -1861,16 +1896,14 @@ fn update_panel<'js>(
 ) -> rquickjs::Result<bool> {
    // Before anything is registered: a refresh of a panel that closed would
    // leave its handlers behind until its plugin unloads.
-   let Some(was) = crate::floating_panels::chrome(panel_id) else {
+   if !crate::floating_panels::holds(panel_id) {
       return Ok(false);
-   };
-   // The title it draws now, not the one it opened with: an update that
-   // leaves the title out keeps whatever the last one set.
-   let title = options
-      .get::<_, Option<String>>("title")?
-      .or_else(|| crate::floating_panels::title(panel_id))
-      .unwrap_or_else(|| opened_with.to_owned());
-   let chrome = panel_chrome(options, was)?;
+   }
+   // Read here and applied below: what this call named is what it changes,
+   // and what it left out comes from the panel as it stands after the
+   // plugin's own getters, so an update one of them made is not undone.
+   let asked_title = options.get::<_, Option<String>>("title")?;
+   let asked = asked_chrome(options)?;
    let mut new_buttons = Vec::new();
    let mut new_controls = Vec::new();
    let mut frames = Vec::new();
@@ -1885,11 +1918,16 @@ fn update_panel<'js>(
    )?;
    // A getter of the plugin's can close the panel on the way through, and
    // callbacks registered for a closed panel would stay until it unloads.
-   if !crate::floating_panels::holds(panel_id) {
+   let Some(was) = crate::floating_panels::chrome(panel_id) else {
       return Ok(false);
-   }
+   };
+   // The title it draws now, not the one it opened with: an update that
+   // leaves the title out keeps whatever the last one set.
+   let title = asked_title
+      .or_else(|| crate::floating_panels::title(panel_id))
+      .unwrap_or_else(|| opened_with.to_owned());
    register_sections(ctx, panel_id, plugin, new_buttons, new_controls);
-   crate::floating_panels::set_chrome(panel_id, chrome);
+   crate::floating_panels::set_chrome(panel_id, asked.merge(was));
    let drawn = crate::floating_panels::update(panel_id, PageModalSpec {
       title,
       sections,
@@ -1898,9 +1936,10 @@ fn update_panel<'js>(
    if !drawn {
       // Closed on the drawing thread between the check above and this
       // handover, after its own close cleared what it held, so these are
-      // taken back here rather than left for the unload. `onClose` stays:
-      // the close that just happened reports it.
-      forget_page_callbacks(panel_id);
+      // taken back here rather than left for the unload, through this call's
+      // own context since the engine is held while a plugin runs. `onClose`
+      // stays: the close that just happened reports it.
+      drop_page_callbacks(ctx, panel_id);
    }
    Ok(drawn)
 }
@@ -2129,16 +2168,7 @@ fn open_page<'js>(
          // replaced took its dismissal with it, so nothing else would ever
          // drop them, and one the user dismissed left these with nothing to
          // find.
-         if let Some(registry) = ctx.userdata::<Desktop<'js>>() {
-            registry
-               .page_buttons
-               .borrow_mut()
-               .retain(|_, (pid, ..)| *pid != page_id);
-            registry
-               .page_controls
-               .borrow_mut()
-               .retain(|(pid, _), _| *pid != page_id);
-         }
+         drop_page_callbacks(&ctx, page_id);
          // Its text boxes only go back on the free list when this close is
          // what ended the page, since a page that is still drawn reads them.
          if modal::close_page(modal_id) {
