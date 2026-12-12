@@ -86,13 +86,13 @@ impl Scale {
       reason = "clamped between two f32 bounds, which the narrowing cannot round past"
    )]
    pub fn to_value(self, fraction: f32) -> f32 {
-      // In f64, and clamped before it is reported: no f32 holds a span of
-      // 16777217, so in f32 the top of such a track reports the value beside
-      // its bound, and a span of the whole float range overflows to infinity.
+      // `(1 - at) * min + at * max` in f64, which lands on both ends exactly:
+      // through a span no float holds, -16777216 to 1 or -f32::MAX to 1, the
+      // top of the track would report the value beside its bound or 0.
       let (min, max) = (f64::from(self.min), f64::from(self.max));
       let (low, high) = (min.min(max), max.max(min));
-      let span = if max - min == 0.0 { 1.0 } else { max - min };
-      let value = f64::mul_add(f64::from(fraction.clamp(0.0, 1.0)), span, min);
+      let at = f64::from(fraction.clamp(0.0, 1.0));
+      let value = f64::mul_add(1.0 - at, min, at * max);
       let value = if self.step > 0.0 {
          let step = f64::from(self.step);
          f64::mul_add(((value - min) / step).round(), step, min)
@@ -149,6 +149,10 @@ mod tests {
       // rounds down a whole step and reports the value beside the bound.
       let lost = Scale::checked(-16_777_216.0, 1.0, 1.0).unwrap();
       assert_eq!((lost.to_value(0.0), lost.to_value(1.0)), (-16_777_216.0, 1.0));
+      // Ends whose span no float holds, so only a lerp that lands on them
+      // reports the top of the track as the top of the scale.
+      let far = Scale::checked(-f32::MAX, 1.0, 0.0).unwrap();
+      assert_eq!((far.to_value(0.0), far.to_value(1.0)), (-f32::MAX, 1.0));
    }
 }
 
