@@ -544,10 +544,13 @@ fn handle_new(ix: &Index<'_>, offset: usize, point: usize, max_offset: usize) ->
                ones = 0;
             }
             // A plain `str q` or vector load is decoded by the index, so the
-            // words above are never handed one.
+            // words above are never handed one. The counts sit at the front of
+            // the allocation, the way the scalar and paired stores read them,
+            // so a store further in is payload rather than a count.
             match step.op {
                Op::VecStore {
                   value,
+                  offset: 0,
                   size: 16,
                   ..
                } => strong |= ones & 1 << value != 0,
