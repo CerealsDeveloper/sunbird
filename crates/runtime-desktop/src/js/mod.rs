@@ -59,8 +59,12 @@ pub struct PanelHandlers<'js> {
 /// a section's place while its drag or its keystroke is still in flight.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ControlKind {
-   /// A slider or a range, both of which report a pair.
-   Track,
+   /// One thumb, whose handler takes the value twice.
+   Slider,
+   /// Two thumbs, kept apart from a slider's so a redraw that puts one in
+   /// the other's place cannot hand its drag to the wrong handler, which the
+   /// pair they both report would have fitted.
+   Range,
    Toggle,
    Text,
    Pick,

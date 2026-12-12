@@ -82,12 +82,17 @@ impl Scale {
    }
 
    pub fn to_value(self, fraction: f32) -> f32 {
-      let value = fraction.clamp(0.0, 1.0).mul_add(self.span(), self.min);
+      let (low, high) = (self.min.min(self.max), self.max.max(self.min));
+      // Clamped before it is reported, not only after a step: a span that
+      // rounds up to the whole float range overflows at the top of the
+      // track, and an infinity reaches a plugin's handler as its value.
+      let value = fraction
+         .clamp(0.0, 1.0)
+         .mul_add(self.span(), self.min)
+         .clamp(low, high);
       if self.step > 0.0 {
          let steps = ((value - self.min) / self.step).round();
-         steps
-            .mul_add(self.step, self.min)
-            .clamp(self.min.min(self.max), self.max.max(self.min))
+         steps.mul_add(self.step, self.min).clamp(low, high)
       } else {
          value
       }
@@ -97,6 +102,25 @@ impl Scale {
    /// reports for it, back in fractions.
    pub fn snapped(self, fraction: f32) -> f32 {
       self.to_fraction(self.to_value(fraction))
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::Scale;
+
+   /// A scale the checks accept has to report inside its own bounds: a span
+   /// that rounds up to the whole float range overflows at the top of the
+   /// track, and the plugin's handler would hear an infinity for the value
+   /// under the thumb.
+   #[test]
+   fn a_checked_scale_reports_inside_its_bounds() {
+      let wide = Scale::checked(f32::from_bits(0x73c0_0000), f32::MAX, 0.0).unwrap();
+      assert_eq!(wide.to_value(1.0), f32::MAX);
+      assert!(wide.to_value(0.5).is_finite());
+      assert_eq!(wide.to_value(0.0), f32::from_bits(0x73c0_0000));
+      let stepped = Scale::checked(0.0, 100.0, 10.0).unwrap();
+      assert_eq!((stepped.to_value(0.0), stepped.to_value(1.0)), (0.0, 100.0));
    }
 }
 
