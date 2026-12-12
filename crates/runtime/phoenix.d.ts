@@ -1604,7 +1604,10 @@ declare namespace Phoenix {
     title?: string;
     /// Drawn at the row's right end, as the plugin's own text: the host never formats a value.
     readout?: string;
-    /// Defaults to 0 and 100.
+    /// Defaults to 0 and 100. A section whose scale no track could draw is left out of the
+    /// page with a line in the console: `min` at or above `max`, a value that is not a
+    /// number, a span wider than a 32 bit float, a `step` the span cannot be divided by, or
+    /// for a range a `low` above its `high`.
     min?: number;
     max?: number;
     /// Snaps to multiples of this above `min`. Unsnapped when absent.

@@ -980,12 +980,17 @@ fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
 static MODAL_OPEN: AtomicBool = AtomicBool::new(false);
 static NEXT_PAGE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Marks a page drawn outside a modal. The first bit left: 63 is the wasm
+/// host's `OWNED`, which a wasm panel id already carries, and 62 is where
+/// the theme editor's trees count from.
+const OUTSIDE_MODAL: u64 = 1 << 61;
+
 /// Takes a page drawn outside a modal out of [`NEXT_PAGE_ID`]'s range. Both
 /// count from 1, and the two numbers key the same drag, text box and code
 /// box state, so panel 2 would otherwise share it with the second modal
 /// page opened this run.
 pub const fn page_outside_modal(id: u64) -> u64 {
-   id | 1 << 63
+   id | OUTSIDE_MODAL
 }
 static ACTIVE_MODAL: LazyLock<Mutex<ModalState>> = LazyLock::new(|| Mutex::new(ModalState::empty()));
 
@@ -1290,13 +1295,24 @@ fn ensure_page_field(
    multiline: bool,
    placeholder: &'static str,
 ) -> Option<RawEntity> {
-   let existing = PAGE_FIELDS
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .get(id)
-      .map(|field| field.entity);
-   if let Some(entity) = existing {
-      return Some(entity);
+   {
+      // A one-line entity drawn as a multiline element draws nothing, so an
+      // update that changes a section's shape hands its entity back and takes
+      // one of the shape now asked for. The same shape keeps what was typed.
+      let mut fields = PAGE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
+      match fields.get(id) {
+         Some(field) if field.multiline == multiline => return Some(field.entity),
+         Some(field) => {
+            let (was, entity) = (field.multiline, field.entity);
+            fields.remove(id);
+            drop(fields);
+            FREE_FIELDS
+               .lock()
+               .unwrap_or_else(PoisonError::into_inner)
+               .push((was, entity));
+         },
+         None => drop(fields),
+      }
    }
    let recycled = {
       let mut free = FREE_FIELDS.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1452,10 +1468,15 @@ fn start_frame() {
 /// [`PANEL_ACTION`].
 const ACTION_INDEX: u64 = 0xFFFF_FFFF;
 /// Marks an id as a panel's, held in [`PANEL_ACTIONS`] instead of a frame's
-/// table. The same bit [`page_outside_modal`] sets, in its own space.
+/// table.
 const PANEL_ACTION: u64 = 1 << 63;
-/// The largest panel id an action id can carry beside its index.
-const PANEL_ID_MAX: u64 = 0x7FFF_FFFF;
+/// Marks a panel action as a wasm plugin's. Only the number below `OWNED`
+/// rides in an action id, and both engines can hold the same one, so the
+/// engine travels with it or they would read one table.
+const PANEL_WASM: u64 = 1 << 62;
+/// The largest panel number an action id can carry beside its index and the
+/// engine it belongs to.
+const PANEL_ID_MAX: u64 = 0x3FFF_FFFF;
 
 /// Every open panel's actions, by panel id. A panel's buttons outlive the
 /// frame they were drawn in, since GPUI can replay the workspace frame
@@ -1511,18 +1532,26 @@ pub fn retain_panel_actions(open: &[u64]) {
 }
 
 fn register_modal_action(action: ModalAction) -> u64 {
+   // Keyed as its own list holds it, wasm bit and all, so a draw fills the
+   // table `begin_panel_actions` cleared. A number an id cannot carry back
+   // falls through to the frame's table.
    let panel = ACTION_PAGE
       .with(Cell::get)
-      .filter(|page| page & PANEL_ACTION != 0)
-      .map(|page| page & !PANEL_ACTION)
-      .filter(|panel| *panel <= PANEL_ID_MAX);
+      .filter(|page| page & OUTSIDE_MODAL != 0)
+      .map(|page| page & !OUTSIDE_MODAL)
+      .filter(|panel| panel & !(phoenix_runtime::wasm::OWNED | PANEL_ID_MAX) == 0);
    if let Some(panel) = panel {
       let mut held = panel_actions();
       let list = held.entry(panel).or_default();
       let index = list.len() as u64;
       list.push(action);
       drop(held);
-      return PANEL_ACTION | panel << 32 | (index & ACTION_INDEX);
+      let engine = if panel & phoenix_runtime::wasm::OWNED == 0 {
+         0
+      } else {
+         PANEL_WASM
+      };
+      return PANEL_ACTION | engine | (panel & PANEL_ID_MAX) << 32 | (index & ACTION_INDEX);
    }
    let mut actions = MODAL_ACTIONS.lock().unwrap_or_else(PoisonError::into_inner);
    let index = actions.live.len() as u64;
@@ -1532,7 +1561,12 @@ fn register_modal_action(action: ModalAction) -> u64 {
 
 fn lookup_modal_action(id: u64) -> Option<ModalAction> {
    if id & PANEL_ACTION != 0 {
-      let panel = id >> 32 & PANEL_ID_MAX;
+      let number = id >> 32 & PANEL_ID_MAX;
+      let panel = if id & PANEL_WASM == 0 {
+         number
+      } else {
+         phoenix_runtime::wasm::OWNED | number
+      };
       let index = usize::try_from(id & ACTION_INDEX).ok()?;
       return panel_actions().get(&panel)?.get(index).cloned();
    }
@@ -2282,15 +2316,31 @@ pub fn replace_page(id: u64, spec: PageModalSpec) -> bool {
    true
 }
 
-/// Closes an open page modal if its id still matches `id`.
-pub fn close_page(id: u64) {
+/// Closes page `id`, on screen or under a dialog that covers it, and says
+/// whether it was there to close. A caller that frees the page's boxes and
+/// handlers needs that answer: a page still covered would be drawn again
+/// when the dialog over it is answered.
+pub fn close_page(id: u64) -> bool {
    let mut guard = active_modal();
+   if let Some(
+      ActiveModal::Choice { under, .. }
+      | ActiveModal::InstallUrl(InstallUrlModal { under, .. })
+      | ActiveModal::CodeEditor(CodeEditorModal { under, .. }),
+   ) = guard.active.as_mut()
+      && under.as_ref().is_some_and(|(page, _)| *page == id)
+   {
+      // Out from under the dialog, so answering that one uncovers nothing.
+      *under = None;
+      return true;
+   }
    if matches!(&guard.active, Some(ActiveModal::Page { id: cur, .. }) if *cur == id)
       && guard.close(Instant::now())
    {
       drop(guard);
       refresh_overlays();
+      return true;
    }
+   false
 }
 
 /// Opens a native GPUI multiline code editor modal for `plugin`.
@@ -3221,6 +3271,9 @@ fn settings_drawn_recently() -> bool {
 fn push_modal(sret: *mut RawVecAny, window: *mut c_void, cx: *mut c_void) {
    if !MODAL_OPEN.load(Ordering::Acquire) {
       IN_SETTINGS.store(false, Ordering::Release);
+      // Nothing draws a queued page's keys in this state, and no modal
+      // frame comes to free them, so the GPUI thread hands them back here.
+      flush_recycles();
       return;
    }
    // ponytail: closing Settings under an open modal hides the modal until
@@ -4205,6 +4258,9 @@ fn icon_button(
    }
    let action = register_modal_action(ModalAction::PageButton(on_press));
    gpui::pointing(&mut row);
+   // Its own press: a panel that drags anywhere would otherwise follow the
+   // pointer while one of its icon buttons is held.
+   crate::floating_panels::leave_press_to_control(&mut row);
    listen_mouse_down(&mut row, (action + 1) as *mut u8, &MODAL_PRESS_VTBL).then_some(row)
 }
 
@@ -5733,6 +5789,44 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
 
 #[cfg(test)]
 mod tests {
+   use std::sync::Arc;
+
+   /// The engines count their ids apart, so both can hold number 7, and a
+   /// press has to reach the panel it was drawn for.
+   #[test]
+   fn a_panel_action_names_its_own_engine() {
+      let wasm = phoenix_runtime::wasm::OWNED | 7;
+      let js_action = {
+         let scope = super::scope_actions(super::page_outside_modal(7));
+         let action = super::register_modal_action(super::ModalAction::PageButton(Arc::new(
+            || {},
+         )));
+         drop(scope);
+         action
+      };
+      let wasm_action = {
+         let scope = super::scope_actions(super::page_outside_modal(wasm));
+         let action = super::register_modal_action(super::ModalAction::PageButton(Arc::new(
+            || {},
+         )));
+         drop(scope);
+         action
+      };
+      assert_ne!(js_action, wasm_action);
+      assert_eq!(js_action & super::PANEL_WASM, 0);
+      assert_eq!(wasm_action & super::PANEL_WASM, super::PANEL_WASM);
+      // Each in the table its own panel's draw fills and its own close drops.
+      let held = super::panel_actions();
+      assert_eq!(held.get(&7).map(Vec::len), Some(1));
+      assert_eq!(held.get(&wasm).map(Vec::len), Some(1));
+      drop(held);
+      assert!(super::lookup_modal_action(js_action).is_some());
+      assert!(super::lookup_modal_action(wasm_action).is_some());
+      super::forget_panel_actions(7);
+      super::forget_panel_actions(wasm);
+      assert!(super::lookup_modal_action(js_action).is_none());
+   }
+
    #[test]
    fn coalesce_folds_whitespace_and_same_colors() {
       let tokens = [

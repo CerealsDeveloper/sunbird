@@ -2195,6 +2195,15 @@ impl Guest {
    }
 }
 
+/// Whether a track's span and its count of steps stay inside a float, taken
+/// in f64 because both overflow while the bounds are finite: a span wider
+/// than `f32::MAX` divides every fraction by infinity, and a step that fine
+/// snaps every value to one end instead of the one under the pointer.
+fn divides(min: f32, max: f32, step: f32) -> bool {
+   let span = f64::from(max) - f64::from(min);
+   span <= f64::from(f32::MAX) && (step <= 0.0 || span / f64::from(step) <= f64::from(f32::MAX))
+}
+
 /// Refuses a slider Discord's `SliderState::new` would panic on (a range
 /// running backwards) or that could never move.
 fn check_slider(slider: &ui::Slider) -> Result<(), ui::UiError> {
@@ -2202,7 +2211,11 @@ fn check_slider(slider: &ui::Slider) -> Result<(), ui::UiError> {
       .into_iter()
       .chain(slider.marks.iter().map(|mark| mark.value))
       .all(f32::is_finite);
-   if !finite || slider.min >= slider.max || slider.step <= 0.0 {
+   if !finite
+      || slider.min >= slider.max
+      || slider.step <= 0.0
+      || !divides(slider.min, slider.max, slider.step)
+   {
       return Err(ui::UiError::Invalid);
    }
    Ok(())
@@ -2214,7 +2227,12 @@ fn check_slider(slider: &ui::Slider) -> Result<(), ui::UiError> {
 fn check_range(range: &ui::Range) -> Result<(), ui::UiError> {
    let finite =
       [range.min, range.max, range.step, range.low, range.high].into_iter().all(f32::is_finite);
-   if !finite || range.min >= range.max || range.step < 0.0 || range.low > range.high {
+   if !finite
+      || range.min >= range.max
+      || range.step < 0.0
+      || range.low > range.high
+      || !divides(range.min, range.max, range.step)
+   {
       return Err(ui::UiError::Invalid);
    }
    Ok(())

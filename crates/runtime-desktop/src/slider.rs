@@ -53,6 +53,23 @@ pub struct Scale {
 }
 
 impl Scale {
+   /// The scale a caller asked for, or None for one no track could draw:
+   /// bounds that are not finite or run backwards, a span that divides every
+   /// fraction by infinity, and a step so fine that the steps across the
+   /// span overflow and snap every value to an end. Both are taken in f64,
+   /// since they overflow in f32 while the bounds are finite.
+   pub fn checked(min: f32, max: f32, step: f32) -> Option<Self> {
+      if !min.is_finite() || !max.is_finite() || !step.is_finite() || min >= max || step < 0.0 {
+         return None;
+      }
+      let span = f64::from(max) - f64::from(min);
+      if span > f64::from(f32::MAX) || (step > 0.0 && span / f64::from(step) > f64::from(f32::MAX))
+      {
+         return None;
+      }
+      Some(Self { min, max, step })
+   }
+
    /// What the track spans, never zero: bounds a float cannot tell apart
    /// would divide by zero however far apart they were written.
    fn span(self) -> f32 {

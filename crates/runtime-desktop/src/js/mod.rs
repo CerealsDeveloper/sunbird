@@ -70,6 +70,10 @@ pub enum ControlKind {
 /// section it belongs to, and the function itself.
 pub type PageControl<'js> = (String, ControlKind, Function<'js>);
 
+/// What a floating panel's header item presses: the plugin that owns it, the
+/// callback, and the number of the row it was handed in.
+pub type HeaderPress<'js> = (String, Function<'js>, u64);
+
 /// What plugins registered with the desktop UI, kept in the runtime's userdata
 /// next to the core's registry.
 #[derive(Default)]
@@ -94,10 +98,12 @@ pub struct Desktop<'js> {
    /// callback across the redraws it causes, so the key has to outlive them.
    pub page_controls:    RefCell<HashMap<(u64, usize), PageControl<'js>>>,
    /// What a floating panel's own header items press, keyed by the panel and
-   /// the item's place in its header. Kept apart from `page_controls`
-   /// because a header is replaced on its own, which is how a plugin feeds
-   /// it a new count, and that must leave the body's handlers alone.
-   pub panel_headers:    RefCell<HashMap<(u64, usize), (String, Function<'js>)>>,
+   /// the item's place in its header, with the number of the row it was
+   /// handed in so a press queued against an older row runs nothing. Kept
+   /// apart from `page_controls` because a header is replaced on its own,
+   /// which is how a plugin feeds it a new count, and that must leave the
+   /// body's handlers alone.
+   pub panel_headers:    RefCell<HashMap<(u64, usize), HeaderPress<'js>>>,
    /// `phoenix.ui.notify` `onPress` callbacks, keyed by banner ID.
    pub notices:          RefCell<HashMap<u64, (String, Function<'js>)>>,
    /// `phoenix.ui.showFloatingPanel` panels, keyed by floating panel id.
@@ -214,7 +220,7 @@ pub fn unload(ctx: &Ctx<'_>, name: &str) {
    registry
       .panel_headers
       .borrow_mut()
-      .retain(|_, (plugin, _)| plugin != name);
+      .retain(|_, (plugin, ..)| plugin != name);
    crate::floating_panels::close_owner(name);
 
    let mut pickers = registry.emoji_pickers.borrow_mut();

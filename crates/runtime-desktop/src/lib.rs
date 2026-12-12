@@ -1068,7 +1068,10 @@ impl Platform for Desktop {
       page: &PageSpec,
       look: &FloatingPanelLook,
    ) -> Result<(), UiRefusal> {
-      if !modal::hooked() {
+      // Not the overlay hook alone: without the builders a title needs, a
+      // card draws nothing, so a plugin hears no rather than holding a
+      // resource for a panel nothing shows.
+      if !floating_panels::supported() {
          return Err(UiRefusal::NotFoundInThisBuild);
       }
       let dismissed: Arc<dyn Fn() + Send + Sync> =

@@ -580,6 +580,25 @@ pub fn dragging() -> bool {
    drag().is_some()
 }
 
+/// Whether this build can draw a panel at all: the overlay its card is
+/// pushed into, and the builders the title every card carries needs. A
+/// binding answers a closed panel rather than a handle nothing would draw.
+pub fn supported() -> bool {
+   crate::modal::hooked() && crate::gpui::supports_accessories()
+}
+
+/// The title `id` draws now, for an update that leaves the title alone: the
+/// one it opened with is not the one it carries after a later update.
+pub fn title(id: u64) -> Option<String> {
+   let panels = panels();
+   let title = panels
+      .iter()
+      .find(|panel| panel.id == id)
+      .map(|panel| panel.spec.title.clone());
+   drop(panels);
+   title
+}
+
 /// Whether `id` is an open panel, for a caller that would otherwise build a
 /// whole page for one that closed.
 pub fn holds(id: u64) -> bool {
