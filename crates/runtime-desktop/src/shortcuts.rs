@@ -240,21 +240,23 @@ pub mod linux {
 
    /// Hooks both libraries before GPUI connects, loading libwayland-client
    /// early when it is installed. libxkbcommon-x11, which Discord links,
-   /// always loads libxcb.
-   pub fn install() {
+   /// always loads libxcb. Whether any hook landed, since each one hears the
+   /// pointer as well as the keys.
+   pub fn install() -> bool {
+      let mut hooked = false;
       if let Some(xcb) = open(c"libxcb.so.1") {
-         attach(xcb, c"xcb_poll_for_event", poll_detour as *const (), &POLL);
-         attach(xcb, c"xcb_wait_for_event", wait_detour as *const (), &WAIT);
+         hooked |= attach(xcb, c"xcb_poll_for_event", poll_detour as *const (), &POLL);
+         hooked |= attach(xcb, c"xcb_wait_for_event", wait_detour as *const (), &WAIT);
       }
       let Some(wayland) = open(c"libwayland-client.so.0") else {
          log::info!("shortcuts: no libwayland-client, X11 keys only");
-         return;
+         return hooked;
       };
       // SAFETY: a live handle and a NUL-terminated name.
       let get_class = unsafe { libc::dlsym(wayland, c"wl_proxy_get_class".as_ptr()) };
       if get_class.is_null() {
          log::warn!("shortcuts: libwayland-client has no wl_proxy_get_class");
-         return;
+         return hooked;
       }
       // SAFETY: `wl_proxy_get_class` has this signature.
       let _ = GET_CLASS.set(unsafe { std::mem::transmute::<*mut c_void, GetClass>(get_class) });
@@ -263,7 +265,7 @@ pub mod linux {
          c"wl_proxy_add_dispatcher",
          add_dispatcher_detour as *const (),
          &ADD_DISPATCHER,
-      );
+      ) || hooked
    }
 
    fn open(name: &CStr) -> Option<*mut c_void> {
@@ -272,18 +274,29 @@ pub mod linux {
       (!lib.is_null()).then_some(lib)
    }
 
-   fn attach(lib: *mut c_void, name: &CStr, detour: *const (), slot: &'static AtomicPtr<c_void>) {
+   fn attach(
+      lib: *mut c_void,
+      name: &CStr,
+      detour: *const (),
+      slot: &'static AtomicPtr<c_void>,
+   ) -> bool {
       // SAFETY: a live handle and a NUL-terminated name.
       let target = NonNull::new(unsafe { libc::dlsym(lib, name.as_ptr()) });
       let (Some(target), Some(detour)) = (target, NonNull::new(detour.cast_mut().cast())) else {
          log::warn!("shortcuts: {} not found", name.to_string_lossy());
-         return;
+         return false;
       };
       // SAFETY: each detour has its target's C signature and reads the
       // original from `slot`, which sunhook fills before the jump.
       match unsafe { Inline::attach_into(target, detour, slot) } {
-         Ok(_) => log::info!("shortcuts: hooked {}", name.to_string_lossy()),
-         Err(err) => log::warn!("shortcuts: {}: {err}", name.to_string_lossy()),
+         Ok(_) => {
+            log::info!("shortcuts: hooked {}", name.to_string_lossy());
+            true
+         },
+         Err(err) => {
+            log::warn!("shortcuts: {}: {err}", name.to_string_lossy());
+            false
+         },
       }
    }
 
@@ -477,6 +490,22 @@ pub mod linux {
       })
    }
 
+   /// The pointer now, for `phoenix_ui_desktop`'s drags, in the points GPUI
+   /// lays out in: a Wayland surface reports its coordinates in points
+   /// already, and an X11 window in device pixels, which are the same where X
+   /// is unscaled.
+   ///
+   /// Unscaled on purpose, unlike [`query_window_input`], which multiplies by
+   /// the surface scale for the physical pixels a plugin asks in.
+   pub fn pointer_now() -> Option<phoenix_ui_desktop::Pointer> {
+      let ([x, y], down) = input::pointer_now()?;
+      Some(phoenix_ui_desktop::Pointer {
+         x,
+         y,
+         primary_down: down,
+      })
+   }
+
    /// Tracks pointer, focus and buffer scale across Discord's Linux windows
    /// from the Wayland and XCB hooks above.
    mod input {
@@ -574,6 +603,15 @@ pub mod linux {
             focused: !state.focus_seen || state.focus == Some(window),
             scale,
          }
+      }
+
+      /// The last position reported for the window the pointer is over, with
+      /// the left button, unscaled.
+      pub fn pointer_now() -> Option<([f32; 2], bool)> {
+         let state = state();
+         let over = state.over?;
+         let at = state.places.iter().find(|(known, _)| *known == over)?.1;
+         Some((at, state.down))
       }
 
       pub fn keyboard_focus(surface: Option<usize>) {

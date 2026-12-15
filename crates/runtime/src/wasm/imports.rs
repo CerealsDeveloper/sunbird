@@ -1901,6 +1901,29 @@ static MOUNTS: Mutex<BTreeMap<u64, Mount>> = Mutex::new(BTreeMap::new());
 
 pub struct Node(pub(crate) Arc<Mutex<NodeData>>);
 
+/// What a `floating-panel` record asks the platform for.
+const fn panel_look(panel: &ui::FloatingPanel) -> crate::platform::FloatingPanelLook {
+   crate::platform::FloatingPanelLook {
+      at:            panel.at,
+      minimized:     panel.minimized,
+      drag_anywhere: panel.drag_anywhere,
+      minimizable:   panel.minimizable,
+      closable:      panel.closable,
+      max_height:    match panel.max_height {
+         ui::PanelHeight::Standard => crate::platform::PanelHeight::Standard,
+         ui::PanelHeight::Fixed(px) => crate::platform::PanelHeight::Fixed(px),
+         ui::PanelHeight::Fit => crate::platform::PanelHeight::Fit,
+      },
+      width:         match panel.width {
+         ui::PanelWidth::Standard => crate::platform::PanelWidth::Standard,
+         ui::PanelWidth::Fixed(px) => crate::platform::PanelWidth::Fixed(px),
+         ui::PanelWidth::Fit => crate::platform::PanelWidth::Fit,
+      },
+      min_width:     panel.min_width,
+      max_width:     panel.max_width,
+   }
+}
+
 /// A mounted button, a held shortcut, an open page or a folder picture, which
 /// comes down when dropped.
 pub enum Mounted {
@@ -2297,7 +2320,46 @@ fn check_slider(slider: &ui::Slider) -> Result<(), ui::UiError> {
       .into_iter()
       .chain(slider.marks.iter().map(|mark| mark.value))
       .all(f32::is_finite);
-   if !finite || slider.min >= slider.max || slider.step <= 0.0 {
+   if !finite
+      || slider.min >= slider.max
+      || slider.step <= 0.0
+      || !crate::platform::divides(slider.min, slider.max, slider.step)
+   {
+      return Err(ui::UiError::Invalid);
+   }
+   Ok(())
+}
+
+/// Refuses a panel corner or size that is not a finite number, a negative
+/// size, and a minimum width above the maximum, none of which a card can be
+/// laid out with.
+fn check_look(panel: &ui::FloatingPanel) -> Result<(), ui::UiError> {
+   let size = |px: f32| px.is_finite() && px >= 0.0;
+   let corner = panel.at.is_none_or(|(x, y)| x.is_finite() && y.is_finite());
+   let width = !matches!(panel.width, ui::PanelWidth::Fixed(px) if !size(px));
+   let height = !matches!(panel.max_height, ui::PanelHeight::Fixed(px) if !size(px));
+   let bounds = panel.min_width.is_none_or(size)
+      && panel.max_width.is_none_or(size)
+      && panel
+         .min_width
+         .zip(panel.max_width)
+         .is_none_or(|(min, max)| min <= max);
+   if corner && width && height && bounds { Ok(()) } else { Err(ui::UiError::Invalid) }
+}
+
+/// Refuses a range that could never be drawn or dragged: ends a float cannot
+/// tell apart divide a fraction by zero, a low end above the high one would
+/// draw a backwards fill, and a step its span is not a whole number of would
+/// snap the top of the track below `max`.
+fn check_range(range: &ui::Range) -> Result<(), ui::UiError> {
+   let finite =
+      [range.min, range.max, range.step, range.low, range.high].into_iter().all(f32::is_finite);
+   if !finite
+      || range.min >= range.max
+      || range.step < 0.0
+      || range.low > range.high
+      || !crate::steps_fit(range.min, range.max, range.step)
+   {
       return Err(ui::UiError::Invalid);
    }
    Ok(())
@@ -2550,6 +2612,16 @@ impl ui::HostNode for Guest {
       self.update_made(&node, Made::Slider(slider))
    }
 
+   fn create_range(&mut self, tag: u32, range: ui::Range) -> Result<Resource<Node>, ui::UiError> {
+      check_range(&range)?;
+      self.create_control(tag, PageControl::Range, Made::Range(range))
+   }
+
+   fn update_range(&mut self, node: Resource<Node>, range: ui::Range) -> Result<(), ui::UiError> {
+      check_range(&range)?;
+      self.update_made(&node, Made::Range(range))
+   }
+
    fn set_code_highlight(&mut self, node: Resource<Node>, enabled: bool) -> Result<(), ui::UiError> {
       let tree = self.tree(&node)?;
       let mut data = lock(&tree);
@@ -2728,7 +2800,42 @@ impl ui::Host for Guest {
       title: String,
       root: Resource<Node>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
-      self.show_page(title, &root, None)
+      self.show_page(title, &root, crate::wasm::pages::How::Page)
+   }
+
+   fn open_floating_panel(
+      &mut self,
+      title: String,
+      panel: ui::FloatingPanel,
+      root: Resource<Node>,
+      header: Option<Resource<Node>>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
+      check_look(&panel)?;
+      let header = header.map(|header| self.free_tree(&header)).transpose()?;
+      let how = crate::wasm::pages::How::Floating(panel_look(&panel), header);
+      self.show_page(title, &root, how)
+   }
+
+   fn set_floating_panel(
+      &mut self,
+      panel: Resource<Mounted>,
+      options: ui::FloatingPanel,
+   ) -> Result<(), ui::UiError> {
+      let Ok(Mounted::Page(id)) = self.table.get(&panel) else {
+         return Err(ui::UiError::WrongKind);
+      };
+      check_look(&options)?;
+      let (id, look) = (*id, panel_look(&options));
+      crate::platform()
+         .ok_or(ui::UiError::NotOnThisPlatform)?
+         .set_floating_panel(id, &look)
+         .map_err(|refused| {
+            // A page or dialog is still open, where a closed panel is not.
+            match refused {
+               UiRefusal::NotFoundInThisBuild if pages::is_open(id) => ui::UiError::WrongKind,
+               refused => refusal(refused),
+            }
+         })
    }
 
    fn open_dialog(

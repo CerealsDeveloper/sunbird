@@ -85,6 +85,7 @@ pub use platform::{
    DialogSpec,
    DiscordBuild,
    Face,
+   FloatingPanelLook,
    Gesture,
    Glyph,
    Here,
@@ -102,8 +103,10 @@ pub use platform::{
    PageNode,
    PageSpec,
    PanelButtonSpec,
+   PanelHeight,
    PanelSpec,
    PickedGif,
+   PanelWidth,
    Picker,
    Piece,
    Platform,
@@ -124,6 +127,7 @@ pub use platform::{
    WasmDecorator,
    WasmGifAction,
    WasmTab,
+   steps_fit,
 };
 
 pub use plugin_platform::PluginPlatform;

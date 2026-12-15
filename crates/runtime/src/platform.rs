@@ -378,6 +378,53 @@ pub struct WasmTab {
    pub priority: i32,
 }
 
+/// How a floating panel opens, beside the [`PageSpec`] it draws.
+#[expect(
+   clippy::struct_excessive_bools,
+   reason = "the flags of the WIT record it carries"
+)]
+#[derive(Clone, Copy, Debug)]
+pub struct FloatingPanelLook {
+   /// How wide the card is drawn, and what the plugin bounds that to. None
+   /// either way is unbounded.
+   pub width:         PanelWidth,
+   pub min_width:     Option<f32>,
+   pub max_width:     Option<f32>,
+   /// Window-relative pixels of its top-left corner, or the host's own
+   /// corner without them.
+   pub at:            Option<(f32, f32)>,
+   pub minimized:     bool,
+   /// Whether a press anywhere on it drags it, not only its header.
+   pub drag_anywhere: bool,
+   /// Which header controls it draws.
+   pub minimizable:   bool,
+   pub closable:      bool,
+   /// How tall its body may grow before it scrolls.
+   pub max_height:    PanelHeight,
+}
+
+/// How tall a floating panel's body may grow before it scrolls.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PanelHeight {
+   /// The host's own cap, just over half the window.
+   #[default]
+   Standard,
+   Fixed(f32),
+   /// No cap: as tall as its nodes, which then never scroll.
+   Fit,
+}
+
+/// How wide a floating panel's card is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum PanelWidth {
+   /// The host's own width.
+   #[default]
+   Standard,
+   Fixed(f32),
+   /// As wide as its widest row, bounded only by `min_width` and `max_width`.
+   Fit,
+}
+
 /// A wasm plugin's page: its title and the node tree it built.
 #[derive(Clone, Debug)]
 pub struct PageSpec {
@@ -385,6 +432,9 @@ pub struct PageSpec {
    pub root:   PageNode,
    /// Set when the plugin opened it as a dialog.
    pub dialog: Option<DialogSpec>,
+   /// A second tree, drawn in a floating panel's header beside the collapse
+   /// and close controls. Other surfaces ignore it.
+   pub header: Option<PageNode>,
 }
 
 /// What makes a page a dialog.
@@ -458,6 +508,43 @@ pub enum TextStyle {
    Heading,
    Label,
    Code { highlight: bool },
+}
+
+/// Whether a track's span and its count of steps stay inside a float, taken
+/// in f64 because both overflow in f32 while the bounds are finite: a span
+/// wider than `f32::MAX` divides every fraction by infinity, and a step that
+/// fine snaps every value to one end.
+pub fn divides(min: f32, max: f32, step: f32) -> bool {
+   let span = f64::from(max) - f64::from(min);
+   span <= f64::from(f32::MAX) && (step <= 0.0 || span / f64::from(step) <= f64::from(f32::MAX))
+}
+
+/// Whether a track the platform draws itself can reach both of its bounds
+/// in steps of `step` (zero for none).
+///
+/// It [`divides`], and its span is a whole number of steps whose last lands
+/// on `max` as a float does (0 to 7 by 3 ends at 6), or rounds past it, which
+/// a track clamps (-1 to 0 by 0.1 ends at 1.5e-8). The count is let off by a
+/// millionth of itself, as 0.1 does not divide 1 exactly in a float.
+#[must_use]
+#[expect(
+   clippy::cast_possible_truncation,
+   reason = "the track reports its top in f32, so that is where it has to equal max"
+)]
+pub fn steps_fit(min: f32, max: f32, step: f32) -> bool {
+   /// How far a step count may fall off a whole number, per step.
+   const SLACK: f64 = 1.0e-6;
+   if !divides(min, max, step) {
+      return false;
+   }
+   if step <= 0.0 {
+      return true;
+   }
+   let steps = (f64::from(max) - f64::from(min)) / f64::from(step);
+   let whole = steps.round();
+   whole >= 1.0
+      && (steps - whole).abs() <= SLACK * whole
+      && f64::mul_add(whole, f64::from(step), f64::from(min)) as f32 >= max
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,6 +627,16 @@ pub enum PageKind {
       value: f32,
       marks: Vec<SliderMark>,
    },
+   /// Two thumbs on one track over `min..=max` in `step`s, the low end kept
+   /// under the high one. A drag reports [`PageEvent::Dragged`]. Drawn by the
+   /// platform itself, so it carries no marks.
+   Range {
+      min:    f32,
+      max:    f32,
+      step:   f32,
+      low:    f32,
+      high:   f32,
+   },
    /// A radio group. Picks report [`PageEvent::Typed`] like a select.
    Radio {
       entries:  Vec<SelectEntry>,
@@ -564,13 +661,14 @@ pub struct SliderMark {
    pub label: Option<String>,
 }
 
-/// A page control only the client's own component draws, which a platform
-/// offers where it has that component.
+/// A page control a platform draws only where it can: most are the client's
+/// own component, so a platform offers them where it has that component.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageControl {
    Segmented,
    Progress,
    Slider,
+   Range,
    Radio,
    Checkbox,
    Badge,
@@ -582,6 +680,14 @@ pub enum PageEvent {
    Pressed(u32),
    Toggled(u32, bool),
    Typed(u32, String),
+   /// A range's pair in its own units, with the scale the drag was drawn on,
+   /// so a drag on a scale the plugin has since replaced is dropped.
+   Dragged {
+      node:  u32,
+      low:   f32,
+      high:  f32,
+      scale: [u32; 3],
+   },
    Dismissed,
 }
 
@@ -979,6 +1085,22 @@ pub trait Platform: Sync {
    fn show_user_panel(&self, _id: u64, _panel: Option<&PanelSpec>) {}
 
    fn remove_user_panel(&self, _id: u64) {}
+
+   /// Draws `page` as a floating panel over Discord's own window. Desktop
+   /// only, and `close_page` and `update_page` take it as any page.
+   fn open_floating_panel(
+      &self,
+      _id: u64,
+      _page: &PageSpec,
+      _look: &FloatingPanelLook,
+   ) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
+
+   /// Changes an open floating panel in place. Desktop only.
+   fn set_floating_panel(&self, _id: u64, _look: &FloatingPanelLook) -> Result<(), UiRefusal> {
+      Err(UiRefusal::NotOnThisPlatform)
+   }
 
    /// Opens wasm page `id`. What the user does there reaches
    /// [`crate::wasm_page_event`].

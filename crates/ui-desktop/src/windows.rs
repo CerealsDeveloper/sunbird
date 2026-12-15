@@ -22,10 +22,12 @@ use crate::{
    DesktopHost,
    Error,
    Pick,
+   Pointer,
    TrayAction,
 };
 
 const CF_UNICODETEXT: u32 = 13;
+const SM_SWAPBUTTON: i32 = 23;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const SW_SHOWNORMAL: i32 = 1;
 
@@ -204,6 +206,8 @@ unsafe extern "system" {
    ) -> i32;
    fn DestroyMenu(menu: *mut c_void) -> i32;
    fn GetCursorPos(pt: *mut Point) -> i32;
+   fn GetAsyncKeyState(key: i32) -> i16;
+   fn GetSystemMetrics(index: i32) -> i32;
    fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
    fn PostQuitMessage(code: i32);
    fn MessageBoxW(hwnd: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
@@ -1244,6 +1248,35 @@ fn reg_err(what: &str, code: i32) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
+   #[expect(
+      clippy::cast_precision_loss,
+      reason = "screen pixels stay far inside what f32 counts exactly"
+   )]
+   fn pointer() -> Option<Pointer> {
+      let mut at = Point { x: 0, y: 0 };
+      // SAFETY: `at` is a live `POINT` the call only writes.
+      if unsafe { GetCursorPos(&raw mut at) } == 0 {
+         return None;
+      }
+      // `GetAsyncKeyState` reads physical buttons, so a left-handed setup's
+      // primary is `VK_RBUTTON`. The high bit is held now; the low bit only
+      // says it was pressed since the last read.
+      // SAFETY: no preconditions.
+      let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+      // SAFETY: no preconditions.
+      let down = unsafe { GetAsyncKeyState(if swapped { 0x02 } else { 0x01 }) } < 0;
+      let scale = crate::webview::window_metrics().map_or(1.0, |(_, scale)| scale);
+      Some(Pointer {
+         x:            at.x as f32 / scale,
+         y:            at.y as f32 / scale,
+         primary_down: down,
+      })
+   }
+
+   fn window_size() -> Option<(f32, f32)> {
+      crate::webview::window_metrics().map(|(size, _)| size)
+   }
+
    fn alert(title: &str, body: &str) {
       message_box(title, body, MB_ICONWARNING);
    }

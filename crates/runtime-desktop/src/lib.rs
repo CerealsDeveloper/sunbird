@@ -39,6 +39,7 @@ mod emoji;
 #[cfg(x86_desktop)]
 mod favorite_media;
 mod fetch;
+mod floating_panels;
 mod folder_icons;
 mod forward;
 mod frames;
@@ -92,6 +93,7 @@ mod server_tooltip;
 mod settings;
 mod shortcuts;
 mod sidebar;
+mod slider;
 mod sound_volume;
 mod spotify;
 mod staff;
@@ -115,6 +117,7 @@ mod views;
 #[cfg(any(x86_desktop, arm64_desktop))]
 mod voice_join;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
+#[cfg(all(target_os = "linux", x86_desktop))] mod window_track;
 
 use std::{
    collections::HashMap,
@@ -143,6 +146,7 @@ use phoenix_runtime::{
    Decoration,
    DiscordBuild,
    Error,
+   FloatingPanelLook,
    Here,
    Holding,
    IconSpec,
@@ -218,28 +222,61 @@ static MOUNTED: LazyLock<Mutex<HashMap<u64, MountSlot>>> = LazyLock::new(Mutex::
 /// The modal each open wasm page is drawn in, by the page's id.
 static PAGES: LazyLock<Mutex<HashMap<u64, u64>>> = LazyLock::new(Mutex::default);
 
+/// What a wasm plugin's `floating-panel` record draws around its nodes.
+const fn panel_chrome(look: &FloatingPanelLook) -> floating_panels::Chrome {
+   floating_panels::Chrome {
+      drag_anywhere: look.drag_anywhere,
+      minimizable:   look.minimizable,
+      closable:      look.closable,
+      max_height:    look.max_height,
+      width:         look.width,
+      min_width:     look.min_width,
+      max_width:     look.max_width,
+   }
+}
+
+/// Wasm page `id`'s header tree, which only a floating panel draws.
+fn page_header(id: u64, page: &PageSpec) -> Option<Arc<floating_panels::HeaderExtra>> {
+   page.header.as_ref().map(|root| {
+      Arc::new(floating_panels::HeaderExtra {
+         root:     root.clone(),
+         on_event: Arc::new(move |event| phoenix_runtime::wasm_page_event(id, event)),
+      })
+   })
+}
+
 /// Wasm page `id` as a modal page holding its tree.
-fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
+/// `footer` for a page drawn as a modal; a floating panel has none, so its
+/// last button stays in the tree.
+fn page_modal(id: u64, page: &PageSpec, footer: bool) -> modal::PageModalSpec {
    let mut root = page.root.clone();
    let mut sections = Vec::with_capacity(3);
    // A page's last child, when it is a primary button, is its main action:
    // drawn in the footer as Discord's dialogs do, and run by Enter. A dialog
    // has a footer of its own.
-   let main = root.children.last().filter(|_| page.dialog.is_none()).and_then(|last| {
-      match &last.kind {
-         PageKind::Button {
-            label,
-            style: ButtonStyle::Primary,
-            disabled: false,
-            ..
-         } => Some((last.key, label.clone())),
-         _ => None,
-      }
-   });
+   let main = root
+      .children
+      .last()
+      .filter(|_| footer && page.dialog.is_none())
+      .and_then(|last| {
+         match &last.kind {
+            PageKind::Button {
+               label,
+               style: ButtonStyle::Primary,
+               disabled: false,
+               ..
+            } => Some((last.key, label.clone())),
+            _ => None,
+         }
+      });
    if let Some((key, label)) = main {
       root.children.pop();
       sections.push(modal::ModalSection::Footer(vec![modal::ModalButton {
          label,
+         // A footer draws Discord's own dialog button, which takes neither an
+         // icon nor a size.
+         icon: None,
+         size: None,
          danger: false,
          primary: true,
          on_press: Arc::new(move || {
@@ -266,6 +303,8 @@ fn page_modal(id: u64, page: &PageSpec) -> modal::PageModalSpec {
    modal::PageModalSpec {
       title: page.title.clone(),
       sections,
+      // A wasm page lays itself out in its own node tree.
+      frames:   Vec::new(),
    }
 }
 
@@ -283,6 +322,9 @@ fn footer_buttons(id: u64, node: &PageNode, buttons: &mut Vec<modal::ModalButton
       let (key, disabled) = (node.key, *disabled);
       buttons.push(modal::ModalButton {
          label:    label.clone(),
+         // Discord's own dialog button, which takes neither of these.
+         icon:     None,
+         size:     None,
          danger:   *style == ButtonStyle::Danger && !disabled,
          primary:  (*style == ButtonStyle::Primary || *active) && !disabled,
          on_press: Arc::new(move || {
@@ -491,6 +533,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       selectable::install(&ix);
       edge_scroll::install(&ix);
    }
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   feature("window_track", || window_track::install(&ix));
    let modal = require(modal::hooked(), "Workspace::render_overlays is not hooked");
    health::record("notices", health::Kind::Feature, modal.clone());
    critical("modal", modal);
@@ -565,7 +609,14 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(target_os = "macos")]
    feature("krisp", || krisp::install(&image));
    #[cfg(target_os = "linux")]
-   feature("shortcuts", shortcuts::linux::install);
+   feature("shortcuts", || {
+      // The same Wayland and XCB hooks answer the pointer, which GPUI keeps
+      // where no locator reaches and this OS answers nowhere else, so a
+      // track is offered only once one of them landed.
+      if shortcuts::linux::install() {
+         phoenix_ui_desktop::set_pointer_source(shortcuts::linux::pointer_now);
+      }
+   });
    let walked = located::get("registry::gateway", || {
       GatewayRegistry::locate(&image)
          .map(|walked| walked.entries().to_vec())
@@ -1032,6 +1083,45 @@ impl Platform for Desktop {
       user_panel::remove(&[id]);
    }
 
+   fn open_floating_panel(
+      &self,
+      id: u64,
+      page: &PageSpec,
+      look: &FloatingPanelLook,
+   ) -> Result<(), UiRefusal> {
+      // Without the builders a title needs a card draws nothing.
+      if !floating_panels::supported() {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      let dismissed: Arc<dyn Fn() + Send + Sync> =
+         Arc::new(move || phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed));
+      floating_panels::open(
+         id,
+         // A wasm plugin's panels close with its page resources, not by
+         // owner, and no plugin is named the empty string.
+         "",
+         page_modal(id, page, false),
+         floating_panels::Look {
+            // The import refused a corner that is not finite.
+            at:        look.at.unwrap_or((24.0, 80.0)),
+            minimized: look.minimized,
+            chrome:    panel_chrome(look),
+            header:    page_header(id, page),
+            on_close:  Some(dismissed),
+         },
+      );
+      Ok(())
+   }
+
+   fn set_floating_panel(&self, id: u64, look: &FloatingPanelLook) -> Result<(), UiRefusal> {
+      // One change under one lock: the close cross can take the panel away
+      // between separate ones.
+      if !floating_panels::restyle(id, panel_chrome(look), look.minimized, look.at) {
+         return Err(UiRefusal::NotFoundInThisBuild);
+      }
+      Ok(())
+   }
+
    fn open_page(&self, id: u64, page: &PageSpec) -> Result<(), UiRefusal> {
       if !modal::hooked() {
          return Err(UiRefusal::NotFoundInThisBuild);
@@ -1041,10 +1131,12 @@ impl Platform for Desktop {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
-         modal::recycle_sliders(id);
+         // Its nodes carry the page's own id, and its boxes are freed once
+         // the modal has faded, since its closing frames still draw them.
+         modal::recycle_page_later(None, &[id]);
          phoenix_runtime::wasm_page_event(id, PageEvent::Dismissed);
       });
-      let shown = modal::open_page_closing(page_modal(id, page), Some(dismissed));
+      let shown = modal::open_page_closing(page_modal(id, page, true), Some(dismissed));
       PAGES
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
@@ -1053,25 +1145,37 @@ impl Platform for Desktop {
    }
 
    fn update_page(&self, id: u64, page: &PageSpec) {
-      let shown = PAGES
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .get(&id)
-         .copied();
-      if let Some(shown) = shown {
-         modal::replace_page(shown, page_modal(id, page));
+      if floating_panels::holds(id) && floating_panels::update(id, page_modal(id, page, false)) {
+         // A panel's header is its own tree, replaced beside the body.
+         floating_panels::set_header(id, page_header(id, page));
+      } else {
+         let shown = PAGES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&id)
+            .copied();
+         if let Some(shown) = shown {
+            modal::replace_page(shown, page_modal(id, page, true));
+         }
       }
+      // After the swap, so the next frame draws only the new trees. A panel's
+      // header is drawn as the page outside a modal.
+      modal::retire_sliders(id, Some(&page.root));
+      modal::retire_sliders(modal::page_outside_modal(id), page.header.as_ref());
    }
 
    fn close_page(&self, id: u64) {
+      if floating_panels::close(id) {
+         return;
+      }
       let shown = PAGES
          .lock()
          .unwrap_or_else(PoisonError::into_inner)
          .remove(&id);
       if let Some(shown) = shown {
          modal::close_page(shown);
+         modal::recycle_page_later(None, &[id]);
       }
-      modal::recycle_sliders(id);
    }
 
    fn take(&self, plugin: &str, tweak: Tweak) -> Result<Holding, UiRefusal> {
@@ -1747,6 +1851,9 @@ impl Platform for Desktop {
          PageControl::Segmented => gpui::hosted::has_segmented(),
          PageControl::Progress => gpui::hosted::has_progress(),
          PageControl::Slider => gpui::hosted::has_slider() && modal::has_entities(),
+         // Drawn out of plain divs: its thumbs need a press listener and
+         // the pointer to follow.
+         PageControl::Range => modal::listens() && phoenix_ui_desktop::has_pointer(),
          PageControl::Radio => gpui::hosted::has_radio(),
          PageControl::Checkbox => gpui::hosted::has_checkbox(),
          PageControl::Badge => gpui::hosted::has_badge(),

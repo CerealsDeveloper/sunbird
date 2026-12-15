@@ -56,16 +56,20 @@ pub(crate) enum Made {
    Segmented(ui::Select),
    Progress(ui::Progress),
    Slider(ui::Slider),
+   Range(ui::Range),
    Radio(ui::Select),
    Checkbox(ui::Checkbox),
    Badge(ui::Badge),
 }
 
 impl Made {
-   /// Whether the user picks in it, which only shows once the page draws
-   /// again.
+   /// Whether what the user did in it is drawn from the node rather than
+   /// held by the platform, as a range's dragged pair is.
    const fn picks(&self) -> bool {
-      matches!(self, Self::Select(_) | Self::Segmented(_) | Self::Radio(_))
+      matches!(
+         self,
+         Self::Select(_) | Self::Segmented(_) | Self::Radio(_) | Self::Range(_)
+      )
    }
 }
 
@@ -121,11 +125,13 @@ struct Page {
    root:    Arc<Mutex<NodeData>>,
    /// Set when the plugin opened the page as a dialog.
    dialog:  Option<Dialog>,
+   /// Set when the plugin opened it as a floating panel with a header tree.
+   header:  Option<Arc<Mutex<NodeData>>>,
    /// The node behind each key of the last drawing.
    keys:    BTreeMap<u32, Weak<Mutex<NodeData>>>,
 }
 
-struct Dialog {
+pub(crate) struct Dialog {
    subtitle: Option<String>,
    size:     DialogSize,
    footer:   Option<Arc<Mutex<NodeData>>>,
@@ -144,6 +150,7 @@ impl Page {
                footer:   dialog.footer.as_ref().map(|footer| draw(footer, keys)),
             }
          }),
+         header: self.header.as_ref().map(|header| draw(header, keys)),
       }
    }
 
@@ -156,6 +163,9 @@ impl Page {
          .and_then(|dialog| dialog.footer.as_ref())
       {
          lock(footer).page = None;
+      }
+      if let Some(header) = &self.header {
+         lock(header).page = None;
       }
    }
 }
@@ -217,6 +227,26 @@ fn draw(node: &Arc<Mutex<NodeData>>, keys: &mut BTreeMap<u32, Weak<Mutex<NodeDat
                   }
                })
                .collect(),
+         }
+      },
+      Made::Range(range) => {
+         // What the drag last reported, until `update-range` replaces it.
+         let (low, high) = data
+            .typed
+            .as_deref()
+            .and_then(|pair| pair.split_once(','))
+            .and_then(|(low, high)| Some((low.parse().ok()?, high.parse().ok()?)))
+            // A span wide enough to overflow reports NaN, which clamp below
+            // would panic on.
+            .filter(|&(low, high): &(f32, f32)| low.is_finite() && high.is_finite())
+            .unwrap_or((range.low, range.high));
+         let low = low.clamp(range.min, range.max);
+         PageKind::Range {
+            min:    range.min,
+            max:    range.max,
+            step:   range.step,
+            low,
+            high:   high.clamp(low, range.max),
          }
       },
       Made::Progress(progress) => {
@@ -400,16 +430,27 @@ pub(crate) fn redraw(node: &Arc<Mutex<NodeData>>) {
    }
 }
 
+/// Where a page's tree is put on screen.
+pub(crate) enum How<'a> {
+   /// A page of its own.
+   Page,
+   /// That tab's page on the user's profile.
+   Tab(&'a WasmTab, u64),
+   Dialog(Dialog),
+   /// A floating panel over Discord's own window, with a header tree drawn
+   /// beside its collapse and close controls. Desktop only.
+   Floating(crate::platform::FloatingPanelLook, Option<Arc<Mutex<NodeData>>>),
+}
+
 impl Guest {
-   /// Shows `root`'s tree as a page of its own, or with `tab` as that tab's
-   /// page on the user's profile.
+   /// Shows `root`'s tree the way `how` asks.
    pub(crate) fn show_page(
       &mut self,
       title: String,
       root: &Resource<Node>,
-      tab: Option<(&WasmTab, u64)>,
+      how: How<'_>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
-      self.show(title, root, None, tab)
+      self.show(title, root, how)
    }
 
    /// Shows `root`'s tree as a dialog, with `footer`'s buttons in its footer.
@@ -425,11 +466,14 @@ impl Guest {
          size: dialog.size.into(),
          footer,
       };
-      self.show(dialog.title, root, Some(shown), None)
+      self.show(dialog.title, root, How::Dialog(shown))
    }
 
    /// A tree no page shows and no node holds, which a page can show.
-   fn free_tree(&self, node: &Resource<Node>) -> Result<Arc<Mutex<NodeData>>, ui::UiError> {
+   pub(crate) fn free_tree(
+      &self,
+      node: &Resource<Node>,
+   ) -> Result<Arc<Mutex<NodeData>>, ui::UiError> {
       let tree = Arc::clone(
          &self
             .table
@@ -447,13 +491,22 @@ impl Guest {
       &mut self,
       title: String,
       root: &Resource<Node>,
-      dialog: Option<Dialog>,
-      tab: Option<(&WasmTab, u64)>,
+      how: How<'_>,
    ) -> Result<Resource<Mounted>, ui::UiError> {
       let platform = crate::platform().ok_or(ui::UiError::NotOnThisPlatform)?;
       let tree = self.free_tree(root)?;
-      if let Some(footer) = dialog.as_ref().and_then(|dialog| dialog.footer.as_ref())
-         && Arc::ptr_eq(footer, &tree)
+      let (dialog, header, how) = match how {
+         How::Dialog(dialog) => (Some(dialog), None, How::Page),
+         How::Floating(look, header) => (None, header, How::Floating(look, None)),
+         how => (None, None, how),
+      };
+      // Neither the footer nor the header may be the root as well: the page
+      // would hold the same nodes twice and draw them in two places.
+      let footer = dialog.as_ref().and_then(|dialog| dialog.footer.as_ref());
+      if footer
+         .into_iter()
+         .chain(&header)
+         .any(|other| Arc::ptr_eq(other, &tree))
       {
          return Err(ui::UiError::WrongKind);
       }
@@ -463,6 +516,7 @@ impl Guest {
          title,
          root: Arc::clone(&tree),
          dialog,
+         header,
          keys: BTreeMap::new(),
       };
       let mut keys = BTreeMap::new();
@@ -475,10 +529,14 @@ impl Guest {
       {
          lock(footer).page = Some(id);
       }
+      if let Some(header) = &page.header {
+         lock(header).page = Some(id);
+      }
       lock(&PAGES).insert(id, Page { keys, ..page });
-      let shown = match tab {
-         Some((tab, user)) => platform.show_tab(tab, user, id, &spec),
-         None => platform.open_page(id, &spec),
+      let shown = match how {
+         How::Tab(tab, user) => platform.show_tab(tab, user, id, &spec),
+         How::Page | How::Dialog(_) => platform.open_page(id, &spec),
+         How::Floating(look, _) => platform.open_floating_panel(id, &spec, &look),
       };
       if let Err(refused) = shown {
          let page = lock(&PAGES).remove(&id);
@@ -492,6 +550,10 @@ impl Guest {
          .push(Mounted::page(id))
          .map_err(|_| ui::UiError::NotOnThisPlatform)
    }
+}
+
+pub(crate) fn is_open(id: u64) -> bool {
+   lock(&PAGES).contains_key(&id)
 }
 
 /// Forgets page `id`, closing it on screen when the plugin asked.
@@ -513,9 +575,10 @@ pub fn event(id: u64, event: PageEvent) {
          return;
       };
       let node = match &event {
-         PageEvent::Pressed(key) | PageEvent::Toggled(key, _) | PageEvent::Typed(key, _) => {
-            page.keys.get(key).and_then(Weak::upgrade)
-         },
+         PageEvent::Pressed(key)
+         | PageEvent::Toggled(key, _)
+         | PageEvent::Typed(key, _)
+         | PageEvent::Dragged { node: key, .. } => page.keys.get(key).and_then(Weak::upgrade),
          PageEvent::Dismissed => Some(Arc::clone(&page.root)),
       };
       let session = page.session.clone();
@@ -545,6 +608,21 @@ pub fn event(id: u64, event: PageEvent) {
          UiEvent::Toggled(on)
       },
       PageEvent::Typed(_, text) => {
+         data.typed = Some(text.clone());
+         UiEvent::Input(text)
+      },
+      PageEvent::Dragged {
+         low, high, scale, ..
+      } => {
+         let Made::Range(range) = &data.made else {
+            return;
+         };
+         // Dropped rather than clamped: the pair is in a scale this node no
+         // longer has.
+         if scale != [range.min.to_bits(), range.max.to_bits(), range.step.to_bits()] {
+            return;
+         }
+         let text = format!("{low},{high}");
          data.typed = Some(text.clone());
          UiEvent::Input(text)
       },

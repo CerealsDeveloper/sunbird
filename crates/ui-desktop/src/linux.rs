@@ -1,5 +1,7 @@
 //! Linux desktop backend through the usual freedesktop command-line helpers,
-//! so the crate links nothing beyond libc.
+//! so the crate links nothing beyond libc. The pointer comes from the hooks
+//! the runtime hands in (see `set_pointer_source`), since nothing answers it
+//! for a native Wayland surface, and Discord's window size is unknown.
 
 use std::{
    collections::HashMap,
@@ -33,6 +35,7 @@ use crate::{
    Error,
    NotifyCaps,
    Pick,
+   Pointer,
    Progress,
    TrayAction,
 };
@@ -312,6 +315,10 @@ const fn platform(message: String) -> Error {
 pub struct Host;
 
 impl DesktopHost for Host {
+   fn pointer() -> Option<Pointer> {
+      crate::pointer_source()
+   }
+
    fn alert(title: &str, body: &str) {
       let shown = dialog("zenity", &[
          "--warning",

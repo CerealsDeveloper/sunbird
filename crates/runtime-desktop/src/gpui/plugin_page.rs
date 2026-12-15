@@ -56,7 +56,7 @@ pub(super) fn open(name: &str, window: *mut c_void, app: *mut c_void) {
       log::warn!("desktop plugin page: GPUI text elements unavailable, not opening {name}");
       return;
    }
-   crate::modal::refill_page_fields();
+   crate::modal::refill_page_fields(&format!("sunbird-set-{name}-"));
    stop_recording();
    {
       let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
@@ -102,6 +102,8 @@ fn page_button(
 ) -> ModalButton {
    ModalButton {
       label: label.to_owned(),
+      icon: None,
+      size: None,
       danger: false,
       primary,
       on_press: Arc::new(on_press),
@@ -130,6 +132,7 @@ fn page(name: &str) -> Option<PageModalSpec> {
       return Some(PageModalSpec {
          title: plugin.name,
          sections,
+         frames: Vec::new(),
       });
    }
    if plugin.state.is_on() {
@@ -145,6 +148,7 @@ fn page(name: &str) -> Option<PageModalSpec> {
    Some(PageModalSpec {
       title: plugin.name,
       sections,
+      frames: Vec::new(),
    })
 }
 
@@ -207,6 +211,8 @@ fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
       let owned = plugin.name.clone();
       actions.push(ModalButton {
          label:    "Remove".to_owned(),
+         icon:     None,
+         size:     None,
          danger:   true,
          primary:  false,
          on_press: Arc::new(move || {
@@ -282,6 +288,7 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
             label:       setting.title.clone(),
             description: setting.description.clone(),
             initial:     value.clone(),
+            keep_text:   false,
             multiline:   setting.multiline,
             on_change:   Arc::new(move |text| {
                phoenix_runtime::set_setting(&plugin, &key, Chosen::Text(text));
@@ -294,6 +301,7 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
             label:       setting.title.clone(),
             description: setting.description.clone(),
             initial:     value.to_string(),
+            keep_text:   false,
             multiline:   false,
             // Text that is not a number yet waits for the next change.
             on_change:   Arc::new(move |text| {
@@ -479,6 +487,7 @@ fn select_section(
       description: setting.description.clone(),
       chosen: shown,
       open,
+      menu: None,
       checks: many,
       toggle: Arc::new(move || {
          let mut open = OPEN_SELECT.lock().unwrap_or_else(PoisonError::into_inner);
